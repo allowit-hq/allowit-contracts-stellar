@@ -101,6 +101,54 @@ impl Rpc for HttpRpc {
             })
     }
 }
+/// The ledger holds no account for an address whose role the reader does not know. The
+/// client-visible code is `account_not_found`.
+pub const ACCOUNT_NOT_FOUND: &str = "Native account not found";
+/// The ledger holds no account for the owner address: it never received funds. The message
+/// states the owner's next step, and the client-visible code is `owner_account_unfunded`.
+pub const OWNER_ACCOUNT_NOT_FOUND: &str = "The network holds no account for the owner address. Send XLM to that address to create the account, then try again.";
+/// The ledger holds no account for the wallet of a policy: its owner closed it, or its setup did
+/// not complete. The client-visible code is `wallet_closed`.
+pub const WALLET_ACCOUNT_NOT_FOUND: &str = "The network holds no account for the wallet address: the wallet was closed, or its setup did not complete. Set up a new wallet for this policy.";
+/// The ledger holds no account for the server's own sending account, which pays the fee of a
+/// policy wallet's operation and sends the server's own transactions. It is a fault of the
+/// server's configuration, not of the owner's accounts: the message states the operator's next
+/// step, and the client-visible code is `service_not_configured`.
+pub const SENDING_ACCOUNT_NOT_FOUND: &str = "The network holds no account for the server's sending account. The operator of the server funds that account or configures another one; the owner's accounts need no change.";
+/// The catalogue code of a missing account, by the message of its role: one code for each
+/// recovery. `None` for any other message.
+pub fn missing_account_code(message: &str) -> Option<&'static str> {
+    match message {
+        ACCOUNT_NOT_FOUND => Some("account_not_found"),
+        OWNER_ACCOUNT_NOT_FOUND => Some("owner_account_unfunded"),
+        WALLET_ACCOUNT_NOT_FOUND => Some("wallet_closed"),
+        SENDING_ACCOUNT_NOT_FOUND => Some("service_not_configured"),
+        _ => None,
+    }
+}
+/// The result of an account read with the message of the account's role for a missing account,
+/// so that each role keeps its own code and next step. Any other failure stays as it is.
+pub(crate) fn for_role<T>(read: Result<T>, missing: &'static str) -> Result<T> {
+    read.map_err(|error| {
+        if error == ACCOUNT_NOT_FOUND {
+            missing.into()
+        } else {
+            error
+        }
+    })
+}
+/// The owner's account. A missing one is [`OWNER_ACCOUNT_NOT_FOUND`].
+pub fn get_owner_account(rpc: &dyn Rpc, address: &str) -> Result<AccountState> {
+    for_role(get_account(rpc, address), OWNER_ACCOUNT_NOT_FOUND)
+}
+/// The Native wallet account of a policy. A missing one is [`WALLET_ACCOUNT_NOT_FOUND`].
+pub fn get_wallet_account(rpc: &dyn Rpc, address: &str) -> Result<AccountState> {
+    for_role(get_account(rpc, address), WALLET_ACCOUNT_NOT_FOUND)
+}
+/// The server's own sending account. A missing one is [`SENDING_ACCOUNT_NOT_FOUND`].
+pub fn get_sending_account(rpc: &dyn Rpc, address: &str) -> Result<AccountState> {
+    for_role(get_account(rpc, address), SENDING_ACCOUNT_NOT_FOUND)
+}
 pub fn get_account(rpc: &dyn Rpc, address: &str) -> Result<AccountState> {
     let key = LedgerKey::Account(LedgerKeyAccount {
         account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(account_key(
@@ -169,7 +217,7 @@ pub fn native_balance(rpc: &dyn Rpc, address: &str) -> Result<NativeBalance> {
         .as_array()
         .ok_or("Missing account entries")?;
     if entries.len() != 1 {
-        return Err("Native account not found".into());
+        return Err(ACCOUNT_NOT_FOUND.into());
     }
     let LedgerEntryData::Account(account) =
         read(entries[0]["xdr"].as_str().ok_or("Missing account XDR")?)?
@@ -284,7 +332,7 @@ fn account_from_response(value: &Value, address: &str) -> Result<AccountState> {
         .as_array()
         .ok_or("Missing account entries")?;
     if entries.len() != 1 {
-        return Err("Native account not found".into());
+        return Err(ACCOUNT_NOT_FOUND.into());
     }
     let raw = entries[0]["xdr"].as_str().ok_or("Missing account XDR")?;
     let LedgerEntryData::Account(account) = read(raw)? else {
@@ -360,7 +408,7 @@ pub fn prepare_with(
     }
     // The server's sending account is the source and pays the fee; the wallet repays its gas
     // to that same account.
-    state.source = get_account(rpc, &super::gas_payee(request, terms)?)?;
+    state.source = get_sending_account(rpc, &super::gas_payee(request, terms)?)?;
     let ceiling = terms.expense.as_ref();
     let mut terms = priced_terms(rpc, c, request, terms, &state, now, expires_at)?;
     // The invocation that carries the priced expense is simulated on its own. A policy that
@@ -793,7 +841,7 @@ pub fn revalidate_prepared(
         calls: p.state.calls,
     });
     let mut current = trusted_state(rpc, &p.config, accounting)?;
-    current.source = get_account(rpc, &crate::gas_payee(&p.request, &p.terms)?)?;
+    current.source = get_sending_account(rpc, &crate::gas_payee(&p.request, &p.terms)?)?;
     // Observation ledgers can advance without changing the transaction's authority or state.
     current.ledger = p.state.ledger;
     if current != p.state {
@@ -1853,7 +1901,7 @@ fn trusted_state_inner(
     // The same reply states when that ledger closed.
     let closed_at = unix_seconds(&latest, "closeTime", "Invalid ledger close time")?;
     if c.route == WalletRoute::Native {
-        let source = get_account(rpc, &c.wallet)?;
+        let source = get_wallet_account(rpc, &c.wallet)?;
         // The wallet account holds exactly the roles of its installation. A signer or a
         // threshold that the installation does not name ends every use of the wallet.
         let paused =

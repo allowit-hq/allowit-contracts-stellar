@@ -861,7 +861,7 @@ impl Provider {
             } => {
                 let spendable = if asset == stellar_xdr::Asset::Native {
                     let paused = checked(
-                        checked(rpc::get_account(self.rpc(), &c.wallet))?
+                        checked(rpc::get_wallet_account(self.rpc(), &c.wallet))?
                             .wallet_status(&c.owner, &c.agent, &c.server),
                     )? == native::owner::WalletStatus::Paused;
                     checked(rpc::native_balance(self.rpc(), &c.wallet))?
@@ -881,8 +881,8 @@ impl Provider {
                 unreachable!("refused before any read")
             }
         };
-        let owner_state = checked(rpc::get_account(self.rpc(), &c.owner))?;
-        let wallet_state = checked(rpc::get_account(self.rpc(), &c.wallet))?;
+        let owner_state = checked(rpc::get_owner_account(self.rpc(), &c.owner))?;
+        let wallet_state = checked(rpc::get_wallet_account(self.rpc(), &c.wallet))?;
         // Each operation bids the same share of the caller's fee limit, within the bounds of
         // one classic operation.
         let fee_per_operation = u32::try_from((fee_limit / 6).clamp(100, 10_000))
@@ -993,7 +993,7 @@ impl Provider {
         let read = || {
             let c = self.fresh(i)?;
             let source = match &sender {
-                Some(Ok(sender)) => checked(rpc::get_account(self.rpc(), sender))?,
+                Some(Ok(sender)) => checked(rpc::get_sending_account(self.rpc(), sender))?,
                 Some(Err(failed)) => return Err(failed.clone()),
                 None => {
                     checked(rpc::trusted_state_for_discovery(self.rpc(), &c, None))?
@@ -1150,7 +1150,7 @@ impl Provider {
             return Ok(p);
         }
         if c.route == WalletRoute::Native {
-            let current = checked(rpc::get_account(self.rpc(), &c.wallet))?;
+            let current = checked(rpc::get_wallet_account(self.rpc(), &c.wallet))?;
             checked(current.validate_roles(&c.owner, &c.agent, &c.server))?;
             if current != p.state.source {
                 return Err(Error::uncertain(
@@ -6314,6 +6314,54 @@ mod owner_steps {
                 "{text}"
             );
             assert_eq!(provider(&failing).problem(&error).code, "", "{text}");
+        }
+    }
+    /// TASK-1249: a ledger read that finds no account reaches the host as the refusal of the
+    /// account's role, with its catalogue code and the next step of that role, in a refusal and
+    /// in a diagnostic session alike. The owner funds an address or sets up a new wallet; the
+    /// operator repairs the server's sending account. An uncertain error with the same text
+    /// names nothing.
+    #[test]
+    fn a_missing_account_reaches_the_host_as_the_refusal_of_its_role() {
+        let c = deployed_wallet();
+        let installation = installed(&c);
+        let steps = Arc::new(Steps::new());
+        let rail = provider(&steps);
+        let classify = |error: &Error| {
+            let session = rail.diagnostic_session(&installation).unwrap().unwrap();
+            (session.classify)(error)
+        };
+        for (message, code, step) in [
+            (
+                rpc::OWNER_ACCOUNT_NOT_FOUND,
+                "owner_account_unfunded",
+                "Send XLM to that address",
+            ),
+            (
+                rpc::WALLET_ACCOUNT_NOT_FOUND,
+                "wallet_closed",
+                "Set up a new wallet",
+            ),
+            (
+                rpc::SENDING_ACCOUNT_NOT_FOUND,
+                "service_not_configured",
+                "The operator of the server funds that account",
+            ),
+            (
+                rpc::ACCOUNT_NOT_FOUND,
+                "account_not_found",
+                "send XLM to it",
+            ),
+        ] {
+            // The provider's own conversion of a failed ledger read.
+            let refused = checked::<()>(Err(message.into())).unwrap_err();
+            assert_eq!(refused.api_code.as_deref(), Some(code));
+            assert!(refused.config, "{code}");
+            for problem in [rail.problem(&refused), classify(&refused)] {
+                assert_eq!((problem.status, problem.code), (409, code));
+                assert!(problem.message.contains(step), "{}", problem.message);
+            }
+            assert_eq!(rail.problem(&Error::uncertain(message)).code, "", "{code}");
         }
     }
     /// A wallet that runs other code than the code that Allowit installed is judged by its

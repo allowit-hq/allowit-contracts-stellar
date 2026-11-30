@@ -71,13 +71,31 @@ fn wallet_error_code(name: &str) -> &'static str {
         _ => "wallet_rejected",
     }
 }
+/// What the reader does after an error of the policy, by the error and its rule. The catalogue
+/// gives the code only a title, so this text is the step that an agent or an owner reads. Every
+/// error of the policy keeps the code `policy_denied`: the server counts it as a denial.
+fn policy_step(name: &str, rule: Option<&str>) -> &'static str {
+    match (rule, name) {
+        (Some(_), _) | (None, "PolicyDenied") => {
+            "Change the request to fit the policy, or ask the owner to change the policy."
+        }
+        (None, "MissingParam" | "InvalidParam") => {
+            "A value is missing or has the wrong form: correct the request, or ask the owner to correct the policy's values."
+        }
+        (None, "Unpriced") => {
+            "An expense that the policy counts has no price: the server's operator supplies the price."
+        }
+        _ => "The policy itself failed on this request: ask the owner to review the policy.",
+    }
+}
 fn policy_denied(name: &str, rule: Option<&str>, contract: Option<u32>) -> Problem {
+    let step = policy_step(name, rule);
     let text = match (rule, contract) {
-        (Some(rule), _) => format!("The policy denied this operation: `{rule}` ({name})."),
+        (Some(rule), _) => format!("The policy denied this operation: `{rule}` ({name}). {step}"),
         (None, Some(code)) => format!(
-            "The policy wallet denied this operation in simulation: {name} (contract error {code})."
+            "The policy wallet denied this operation in simulation: {name} (contract error {code}). {step}"
         ),
-        (None, None) => format!("The policy denied this operation: {name}."),
+        (None, None) => format!("The policy denied this operation: {name}. {step}"),
     };
     coded(409, "policy_denied", text)
         .with_details(json!({"rule":rule,"error":name,"contractError":contract}))
@@ -97,8 +115,10 @@ pub fn rule_denial(code: u32) -> Problem {
 /// names the wallet only with the proof of `rpc::simulation_fault`. Other wallet contract errors
 /// keep their own codes. An error that another contract raised, such as the asset contract or a
 /// vault, or whose origin is unknown, is a plain wallet rejection with the raw code. A stale owner
-/// observation is `stale_owner_observation`, which a caller can retry once. Anything else stays
-/// a plain conflict.
+/// observation is `stale_owner_observation`, which a caller can retry once. An address without
+/// an account on the ledger has the code of its role: `owner_account_unfunded` for the owner,
+/// `wallet_closed` for a wallet account, `service_not_configured` for the server's own sending
+/// account and `account_not_found` for any other address. Anything else stays a plain conflict.
 /// The problem of an error that names no refusal: a plain conflict with the error's own text.
 pub fn unnamed(message: impl Into<String>) -> Problem {
     fail(message)
@@ -131,6 +151,21 @@ pub fn denial(message: &str, contract: Option<&ContractFault>, wallet: &str) -> 
             "params_differ_from_wallet",
             "The wallet's params on the ledger are not the ones that its installation stores.",
         );
+    }
+    // A missing account has the code of its role, and the message of that role says who does
+    // what next: the owner funds its address or sets up a new wallet, or the operator configures
+    // the server's sending account.
+    if let Some(code) = contract
+        .is_none()
+        .then(|| crate::rpc::missing_account_code(message))
+        .flatten()
+    {
+        let text = if message == crate::rpc::ACCOUNT_NOT_FOUND {
+            "The network holds no account for an address of this step. Check the address, or send XLM to it to create its account."
+        } else {
+            message
+        };
+        return coded(409, code, text);
     }
     if contract.is_none() && message == crate::rpc::EXECUTABLE_DIFFERS {
         return coded(
@@ -217,6 +252,42 @@ mod tests {
         let problem = denial(crate::rpc::EXECUTABLE_DIFFERS, None, "wallet");
         assert_eq!(problem.code, "custom_code_hash_mismatch");
         assert_eq!(problem.status, 409);
+    }
+    #[test]
+    fn an_address_without_an_account_has_the_code_and_the_next_step_of_its_role() {
+        use crate::rpc;
+        for (message, code, step) in [
+            (
+                rpc::OWNER_ACCOUNT_NOT_FOUND,
+                "owner_account_unfunded",
+                "Send XLM to that address",
+            ),
+            (
+                rpc::WALLET_ACCOUNT_NOT_FOUND,
+                "wallet_closed",
+                "Set up a new wallet",
+            ),
+            (
+                rpc::SENDING_ACCOUNT_NOT_FOUND,
+                "service_not_configured",
+                "The operator of the server funds that account",
+            ),
+            (
+                rpc::ACCOUNT_NOT_FOUND,
+                "account_not_found",
+                "send XLM to it to create its account",
+            ),
+        ] {
+            let problem = denial(message, None, "");
+            assert_eq!((problem.status, problem.code), (409, code));
+            assert!(problem.message.contains(step), "{}", problem.message);
+            // A contract's own error with the same text is not the ledger's answer.
+            let fault = ContractFault {
+                code: 1,
+                contract: None,
+            };
+            assert_ne!(denial(message, Some(&fault), "").code, code);
+        }
     }
     #[test]
     fn a_stale_owner_observation_has_its_own_code() {

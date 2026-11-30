@@ -97,6 +97,113 @@ fn native_setup_retains_before_sign_and_recovers_lost_reply_without_another_sign
         1
     );
 }
+/// A chain that holds no account for `address`: nobody funded it, or its owner closed it.
+struct Without {
+    chain: Chain,
+    address: String,
+}
+impl crate::rpc::Rpc for Without {
+    fn call(&self, method: &str, params: Value) -> crate::Result<Value> {
+        let asked = params["keys"]
+            .as_array()
+            .and_then(|keys| match keys.as_slice() {
+                [key] => crate::read::<stellar_xdr::LedgerKey>(key.as_str()?).ok(),
+                _ => None,
+            });
+        if method == "getLedgerEntries"
+            && let Some(stellar_xdr::LedgerKey::Account(key)) = asked
+        {
+            let stellar_xdr::PublicKey::PublicKeyTypeEd25519(key) = key.account_id.0;
+            if crate::account_for_public_key(&key.0) == self.address {
+                return Ok(json!({"latestLedger": 120, "entries": []}));
+            }
+        }
+        self.chain.call(method, params)
+    }
+}
+/// TASK-1249: the setup reads the owner's account first. An owner address without an account is
+/// the owner's to fund: the refusal reaches the host with `owner_account_unfunded` and that next
+/// step, before any signature and with nothing retained to resume.
+#[test]
+fn a_setup_whose_owner_has_no_account_is_the_owners_refusal_before_any_signature() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().canonicalize().unwrap().join("proof")).unwrap();
+    let c = selection().config;
+    let runtime = Runtime::from_rpc(Arc::new(Without {
+        chain: Chain::new(c.clone()),
+        address: c.owner.clone(),
+    }));
+    let request = SetupRequest {
+        network: c.network.clone(),
+        owner: c.owner.clone(),
+        agent: c.agent.clone(),
+        server: c.server.clone(),
+        request_id: "setup-unfunded-001".into(),
+        fee_per_operation: 100,
+        asset: None,
+        funding: None,
+    };
+    let signer = key();
+    let error =
+        workflow::configure_native(&runtime, &store, &request, &signer, &|| Ok(wire::now()))
+            .unwrap_err();
+    assert_eq!(error.api_code.as_deref(), Some("owner_account_unfunded"));
+    assert_eq!(error.message, crate::rpc::OWNER_ACCOUNT_NOT_FOUND);
+    assert!(error.message.contains("Send XLM to that address"));
+    // A refusal, not an unknown outcome.
+    assert!(error.config);
+    assert_eq!(signer.calls.load(Ordering::SeqCst), 0);
+    let saved: Option<Value> = store.load(&request.request_id).unwrap();
+    assert!(saved.is_none_or(|record| record["signedXdr"].is_null()));
+    // Any other failed read of the account stays one validation failure.
+    struct Broken;
+    impl crate::rpc::Rpc for Broken {
+        fn call(&self, _: &str, _: Value) -> crate::Result<Value> {
+            Ok(json!({"entries": "none"}))
+        }
+    }
+    let other = workflow::configure_native(
+        &Runtime::from_rpc(Arc::new(Broken)),
+        &store,
+        &SetupRequest {
+            request_id: "setup-unread-001".into(),
+            ..request
+        },
+        &signer,
+        &|| Ok(wire::now()),
+    )
+    .unwrap_err();
+    assert_eq!(other.api_code, None);
+}
+/// TASK-1249: an owner step on a Native wallet reads the wallet account. A wallet address without
+/// an account was closed, or its setup did not complete: the refusal reaches the host with
+/// `wallet_closed` and the owner's next step.
+#[test]
+fn an_owner_step_on_a_wallet_without_an_account_is_wallet_closed() {
+    let native = native_selection();
+    let client = OwnerClient::with_authority(
+        &authority("http://127.0.0.1:1"),
+        "http://localhost:5173",
+        &native.config.owner,
+    )
+    .unwrap();
+    // The fixture chain holds the wallet account of the selection.
+    let chain = Chain::new(native.config.clone());
+    client.verify_binding(&native, &chain).unwrap();
+    let closed = Without {
+        chain,
+        address: native.config.wallet.clone(),
+    };
+    let error = client.verify_binding(&native, &closed).unwrap_err();
+    assert_eq!(error.api_code.as_deref(), Some("wallet_closed"));
+    assert_eq!(error.message, crate::rpc::WALLET_ACCOUNT_NOT_FOUND);
+    assert!(
+        error
+            .message
+            .contains("Set up a new wallet for this policy")
+    );
+    assert!(error.config);
+}
 /// The CLI's setup funds the wallet in its one owner transaction: the starting balance holds the
 /// reserve, the float and the owner's amount, and the owner's account is its source. The request
 /// binds the amount, so the same request ID with another amount signs nothing.

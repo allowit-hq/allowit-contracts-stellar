@@ -174,7 +174,13 @@ the route keeps the engine's code and message, for example 409 `params_differ_fr
 route answers 404; the client then reads the status of the newest operation that the journal retains for the policy,
 and a wallet without a retained operation has no report.
 
-A 409 `operation_unresolved` or `operation_changed` leaves the operation open: a status poll reads the same request ID
+A non-2xx reply of the engine reaches the caller as its sender gave it: the status, the stable code, the checked
+details (`rule`, `error`, `contractError`) and the sender's own text, which says what happened and what the reader
+does next. The client adds words only to a reply without a text. It does not decide whether a reply is a definite
+refusal or leaves an operation unresolved: that depends on the call that the reply answers and on what the client has
+signed, and the SDK's execution decides it from the error and from `Retained::signed` of the journal.
+
+A 409 `operation_unresolved` or `operation_changed` asks for another read: a status poll reads the same request ID
 again until the wait ends, then returns exit code 5 with the engine's code and message. A 409 `operation_refused` is
 the engine's refusal of a preparation or submission, with the engine's message. After a refused submission the client
 reads the status within the wait, because only the status proves that the engine sent nothing. A 409 without a code,
@@ -362,6 +368,20 @@ entry in the error catalogue of Allowit core (`allowit_core::errors`): a title a
 with the rail's own message. `tests/error_catalogue.rs` fails for a code of that module, a code that the runtime
 clients name, or a code of Core that the rail gives, without an entry. The reason codes of the payment protocol that
 the settlement service returns (`invalidReason`, `errorReason`) belong to that protocol and are not in the catalogue.
+
+An address without an account on the ledger has the refusal of its role, and the message of the role says who does
+what next (`rpc::missing_account_code`): `owner_account_unfunded` for the owner's address, which the owner funds;
+`wallet_closed` for the wallet account of a policy, which needs a new wallet; `service_not_configured` for the server's
+own sending account, which the server's operator funds or replaces; and `account_not_found` for any other address.
+`rpc::get_owner_account`, `get_wallet_account` and `get_sending_account` read an account in its role, and
+`admin::Deployer` reads the owner's account for a creation and the sending account for an upload or a renewal.
+`provider::failure` gives the client error the code, and `provider::diagnostics` gives it to the server's reply. The
+owner workflow keeps these refusals whole; any other failed account read stays one validation failure.
+
+Every error of the policy keeps the code `policy_denied`, which the server counts as a denial. Its message names the
+error and the reader's next step: change the request or the policy for a rule's denial, correct a value for
+`MissingParam` or `InvalidParam`, the operator's price for `Unpriced`, and the owner's review of the policy for any
+other error.
 
 ## Owner setup
 

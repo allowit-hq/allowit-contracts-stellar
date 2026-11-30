@@ -12,7 +12,18 @@ use allowit_core::errors;
 use std::collections::BTreeSet;
 
 /// The codes that files other than the diagnostics name, with the file's text.
-const NAMED: [(&str, &str, &[&str]); 2] = [
+const NAMED: [(&str, &str, &[&str]); 3] = [
+    (
+        "src/rpc.rs",
+        include_str!("../src/rpc.rs"),
+        // The code of a missing account, by its role.
+        &[
+            "account_not_found",
+            "owner_account_unfunded",
+            "service_not_configured",
+            "wallet_closed",
+        ],
+    ),
     (
         "src/provider/runtime/client.rs",
         include_str!("../src/provider/runtime/client.rs"),
