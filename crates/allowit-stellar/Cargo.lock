@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "allowit-core"
 version = "0.20.1"
-source = "git+https://github.com/allowit-hq/allowit-core.git?rev=b51ec6aab560c6844b2255a45d90a1233d0bd8db#b51ec6aab560c6844b2255a45d90a1233d0bd8db"
+source = "git+https://github.com/allowit-hq/allowit-core.git?rev=746b402415424da272d7184adc03a7cb22975d5b#746b402415424da272d7184adc03a7cb22975d5b"
 dependencies = [
  "libc",
  "reqwest",

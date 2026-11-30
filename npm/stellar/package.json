@@ -18,7 +18,7 @@
     }
   },
   "dependencies": {
-    "@allowit/core": "github:allowit-hq/allowit-core#b51ec6aab560c6844b2255a45d90a1233d0bd8db",
+    "@allowit/core": "github:allowit-hq/allowit-core#746b402415424da272d7184adc03a7cb22975d5b",
     "@noble/curves": "1.9.7",
     "@noble/hashes": "1.8.0",
     "@stellar/freighter-api": "6.0.1",

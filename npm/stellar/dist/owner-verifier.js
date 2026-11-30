@@ -21,9 +21,9 @@ const optionalText = (v) => v === undefined || text(v);
 export function ownerIntentOf(value) {
     if (!object(value) || !object(value.reviewed))
         return null;
-    const { action, owner, walletKind, wallet, agent, amount, codeHash } = value, { source, params, asset } = value.reviewed;
+    const { action, owner, walletKind, wallet, installation, agent, amount, codeHash } = value, { source, params, asset } = value.reviewed;
     if (!ACTIONS.includes(action) || !KINDS.includes(walletKind) || !text(owner) || typeof source !== 'string'
-        || !object(params) || !optionalText(wallet) || !optionalText(agent) || !optionalText(amount) || !optionalText(codeHash))
+        || !object(params) || !optionalText(wallet) || !optionalText(installation) || !optionalText(agent) || !optionalText(amount) || !optionalText(codeHash))
         return null;
     if (asset !== undefined && asset !== null && !(object(asset) && text(asset.symbol) && (asset.issuer === null || text(asset.issuer))))
         return null;
@@ -37,7 +37,7 @@ export function ownerIntentOf(value) {
     return {
         action: action, owner, walletKind: walletKind,
         reviewed: { source, params: values, ...(object(asset) ? { asset: { symbol: asset.symbol, issuer: asset.issuer } } : {}) },
-        ...(wallet === undefined ? {} : { wallet }), ...(agent === undefined ? {} : { agent }),
+        ...(wallet === undefined ? {} : { wallet }), ...(installation === undefined ? {} : { installation }), ...(agent === undefined ? {} : { agent }),
         ...(amount === undefined ? {} : { amount }), ...(codeHash === undefined ? {} : { codeHash }),
     };
 }
@@ -96,7 +96,7 @@ export async function chainFacts(network, intent, send = fetch) {
     return { owner, wallet, roles };
 }
 const inputLimit = 512 * 1024;
-const verifierHash = '40c23305a058592be467db0bd1d21f92bdf5f46d74db0ef8fbf0332ce6a7d391';
+const verifierHash = 'ccceea6800a99bc42805a62f3369254c69e01544e293b2c111ac4cc42a632484';
 let verifier;
 async function loadVerifier() {
     const response = await fetch(new URL('./owner-verifier.wasm', import.meta.url));
@@ -136,7 +136,8 @@ export async function verifyOwnerStep(step, intent, chain) {
     const request = {
         action: intent.action, owner: intent.owner, walletKind: intent.walletKind, source: reviewed.source, params: reviewed.params,
         ...(reviewed.asset ? { asset: { symbol: reviewed.asset.symbol, issuer: reviewed.asset.issuer } } : {}),
-        ...(intent.wallet === undefined ? {} : { wallet: intent.wallet }), ...(intent.agent === undefined ? {} : { agent: intent.agent }),
+        ...(intent.wallet === undefined ? {} : { wallet: intent.wallet }), ...(intent.installation === undefined ? {} : { installation: intent.installation }),
+        ...(intent.agent === undefined ? {} : { agent: intent.agent }),
         ...(intent.amount === undefined ? {} : { amount: intent.amount }), ...(intent.codeHash === undefined ? {} : { codeHash: intent.codeHash }),
     };
     const facts = `{"owner":${accountJson(chain.owner)}${chain.wallet ? `,"wallet":${accountJson(chain.wallet)}` : ''}${chain.roles ? `,"roles":${JSON.stringify({ agent: chain.roles.agent, server: chain.roles.server })}` : ''}}`;

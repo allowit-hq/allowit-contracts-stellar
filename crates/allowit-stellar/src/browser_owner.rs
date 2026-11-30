@@ -68,6 +68,10 @@ struct Intent {
     asset: Option<IntentAsset>,
     #[serde(default)]
     wallet: Option<String>,
+    /// The identifier of the policy's installation, as the policy's own record names it. The
+    /// address of a contract wallet follows from the owner's account and this identifier.
+    #[serde(default)]
+    installation: Option<String>,
     #[serde(default)]
     agent: Option<String>,
     #[serde(default)]
@@ -425,6 +429,29 @@ fn installation(
     })
 }
 
+/// The contract wallet of the owner's request: the address that the owner's account creates for
+/// the policy's installation. Only the owner's account can create a contract at that address,
+/// so a step on it acts on a wallet of the owner, whatever the service names. A wallet of the
+/// request that is another address is refused.
+fn owned_wallet(network: &str, intent: &Intent) -> Result<(String, [u8; 32])> {
+    let installation = intent
+        .installation
+        .as_deref()
+        .ok_or("The owner's request names no installation of the policy, so its wallet cannot be told from another contract")?;
+    let instance = crate::unhex::<32>(installation).map_err(|_| {
+        "The installation of the owner's request is no installation identifier".to_owned()
+    })?;
+    let salt = crate::admin::wallet_salt(&instance);
+    let wallet = crate::admin::wallet_address(network, &intent.owner, &salt)?;
+    if intent.wallet.as_ref().is_some_and(|named| named != &wallet) {
+        return Err(format!(
+            "The wallet {} of this policy is not the wallet that your account creates for its installation",
+            intent.wallet.as_deref().unwrap_or_default()
+        ));
+    }
+    Ok((wallet, salt))
+}
+
 /// The owner action of a contract wallet, and what to say when the step is another one.
 fn contract_action(
     network: &str,
@@ -433,6 +460,7 @@ fn contract_action(
     tx: &Transaction,
 ) -> Result<OwnerAction> {
     let words = asked(intent, asset);
+    let (owned, owned_salt) = owned_wallet(network, intent)?;
     let wallet = || {
         intent
             .wallet
@@ -462,8 +490,13 @@ fn contract_action(
             if intent.wallet_kind == "custom" && intent.code_hash.is_none() {
                 return Err("The owner's request names no code hash of your build".into());
             }
-            let wallet = crate::admin::wallet_address(network, &intent.owner, &salt)?;
-            let config = installation(network, intent, asset, &wallet, server, gas_cap)?;
+            // The creation makes the wallet of this installation, at the address of its salt.
+            if salt != owned_salt {
+                return Err(format!(
+                    "The step creates another wallet than the wallet of this policy's installation. You asked to {words}."
+                ));
+            }
+            let config = installation(network, intent, asset, &owned, server, gas_cap)?;
             let funding = crate::admin::creation_funding(
                 &config,
                 intent
@@ -906,7 +939,11 @@ mod tests {
     const NOW: u64 = 1_800_000_000;
     const NETWORK: &str = "stellar:testnet";
     const CODE: &str = "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT])?;\n    Ok(())\n}\n";
-    const SALT: [u8; 32] = [8; 32];
+    /// The installation of the policy, as its record names it, and the salt of its wallet.
+    const INSTANCE: [u8; 32] = [4; 32];
+    fn salt() -> [u8; 32] {
+        crate::admin::wallet_salt(&INSTANCE)
+    }
     /// The owner's own build of a Custom wallet's code, by its hash.
     const BUILD: [u8; 32] = [9; 32];
     fn owner() -> String {
@@ -971,8 +1008,8 @@ mod tests {
         let rules = crate::policy::tier_rules(tier, CODE).unwrap();
         WalletConfig {
             network: NETWORK.into(),
-            policy_instance: [4; 32],
-            wallet: crate::admin::wallet_address(NETWORK, &owner(), &SALT).unwrap(),
+            policy_instance: INSTANCE,
+            wallet: crate::admin::wallet_address(NETWORK, &owner(), &salt()).unwrap(),
             owner: owner(),
             agent: agent(),
             server: server(),
@@ -997,7 +1034,7 @@ mod tests {
     fn contract_intent(kind: &str, action: &str, limit: i64) -> Value {
         let mut intent = json!({
             "action": action, "owner": owner(), "walletKind": kind, "source": CODE,
-            "params": params(limit), "agent": agent(),
+            "params": params(limit), "agent": agent(), "installation": crate::hex(&INSTANCE),
         });
         if action != "create_wallet" {
             intent["wallet"] = json!(contract_config(kind, limit).wallet);
@@ -1086,7 +1123,7 @@ mod tests {
             args: vec![
                 x::ScVal::Address(addr(&c.owner)),
                 bytes(&c.module_digest),
-                bytes(&SALT),
+                bytes(&salt()),
                 x::ScVal::Vec(Some(constructor.clone().try_into().unwrap())),
                 funding,
             ]
@@ -1097,7 +1134,7 @@ mod tests {
             contract_id_preimage: x::ContractIdPreimage::Address(
                 x::ContractIdPreimageFromAddress {
                     address: addr(&c.owner),
-                    salt: x::Uint256(SALT),
+                    salt: x::Uint256(salt()),
                 },
             ),
             executable: x::ContractExecutable::Wasm(x::Hash(c.module_digest)),
@@ -1662,6 +1699,64 @@ mod tests {
         let mut unknown = case.clone();
         unknown.intent["action"] = json!("approve_policy");
         assert!(refusal(&unknown).contains("prepared the step"));
+        // A contract wallet is the wallet that the owner's account creates for the policy's
+        // installation. A service that names another contract in its reply and in its step
+        // gets no signature, and neither does a request without the installation.
+        let other_wallet = crate::test_support::contract_address([7; 32]);
+        for action in [
+            "fund",
+            "pause",
+            "resume",
+            "return",
+            "update_params",
+            "extend",
+        ] {
+            let mut foreign = contract_case("standard", action);
+            foreign.intent["wallet"] = json!(other_wallet);
+            assert!(
+                refusal(&foreign).contains("is not the wallet that your account creates"),
+                "{action}"
+            );
+            let mut unnamed = contract_case("standard", action);
+            unnamed
+                .intent
+                .as_object_mut()
+                .unwrap()
+                .remove("installation");
+            assert!(
+                refusal(&unnamed).contains("names no installation"),
+                "{action}"
+            );
+        }
+        // A funding of a foreign contract that the reply and the step both name.
+        let c = contract_config("standard", 20_000_000);
+        let mut redirected = contract_case("standard", "fund");
+        redirected.intent["wallet"] = json!(other_wallet);
+        change_step(&mut redirected.step, |tx| {
+            set_call(
+                tx,
+                x::InvokeContractArgs {
+                    contract_address: addr(&c.asset),
+                    function_name: symbol("transfer"),
+                    args: vec![
+                        x::ScVal::Address(addr(&owner())),
+                        x::ScVal::Address(addr(&other_wallet)),
+                        money(15_000_000),
+                    ]
+                    .try_into()
+                    .unwrap(),
+                },
+                vec![],
+            )
+        });
+        assert!(refusal(&redirected).contains("is not the wallet that your account creates"));
+        // A creation at the address of another installation.
+        let mut creation_case = contract_case("standard", "create_wallet");
+        creation_case.intent["installation"] = json!(crate::hex(&[5; 32]));
+        assert!(
+            refusal(&creation_case)
+                .contains("creates another wallet than the wallet of this policy's installation")
+        );
         // A Custom creation and renewal name the code of the owner's own build.
         for action in ["create_wallet", "extend"] {
             let mut unbuilt = contract_case("custom", action);
@@ -1828,7 +1923,7 @@ mod tests {
                 }
                 let mut intent = json!({"action": i["action"], "owner": i["owner"],
                     "walletKind": i["walletKind"], "reviewed": reviewed});
-                for key in ["wallet", "agent", "amount", "codeHash"] {
+                for key in ["wallet", "installation", "agent", "amount", "codeHash"] {
                     if !i[key].is_null() {
                         intent[key] = i[key].clone();
                     }

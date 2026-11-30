@@ -61,6 +61,9 @@ read, the code is `network_unavailable`, and the owner tries again. No step is s
   (its next sequence number) and, for a wallet account, that account and its first transaction, the setup that the
   owner signed. The agent's key and the server's key of a wallet account are those of that setup, so a resume
   restores no other key.
+- A contract wallet is the wallet that the owner's account creates for the policy's installation (`intent.installation`):
+  the verifier derives its address from the two and refuses a step on any other contract, also when the service names
+  that contract in its reply. Only the owner's account can create a contract at the derived address.
 - The verifier builds the owner's action from the intent and those reads and requires the exact transaction: the
   contract, the function and each argument of a contract call, or each operation of a wallet account's step, with
   the owner's next sequence number, a fee within the rail's ceiling of the action and a time bound of at most five
