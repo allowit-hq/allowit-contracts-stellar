@@ -5,7 +5,8 @@
   "license": "MIT",
   "type": "module",
   "files": [
-    "dist"
+    "dist",
+    "tests/fixtures/owner-steps.json"
   ],
   "exports": {
     ".": {

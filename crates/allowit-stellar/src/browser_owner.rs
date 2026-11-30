@@ -1890,8 +1890,121 @@ mod tests {
         let (length, text) = bridge(&json!({"step": case.input()["step"]}));
         assert!(length > 0 && text.contains("incomplete"), "{text}");
     }
+    /// The public ledger history of the network of the cases, as the signing element reads it.
+    const HISTORY: &str = "https://horizon-testnet.stellar.org";
+    /// The record of an account in the public ledger history.
+    fn account_record(state: &AccountState) -> Value {
+        let mut signers: Vec<Value> = state
+            .signers
+            .iter()
+            .map(|s| json!({"key": s.key, "weight": s.weight, "type": "ed25519_public_key"}))
+            .collect();
+        signers.push(json!({"key": state.address, "weight": state.master_weight, "type": "ed25519_public_key"}));
+        json!({
+            "account_id": state.address, "sequence": state.sequence.to_string(),
+            "thresholds": {"low_threshold": state.low_threshold, "med_threshold": state.medium_threshold,
+                "high_threshold": state.high_threshold},
+            "signers": signers,
+        })
+    }
+    /// The setup transaction of the wallet account of the cases, signed by the owner and by the
+    /// account's own key a day before the cases: the first transaction of the account.
+    fn signed_setup() -> String {
+        let created = NOW - 86_400;
+        let key = crate::owner::WalletKey::from_seed(&[WALLET_ACCOUNT; 32]);
+        let mut state = fresh(&owner());
+        state.sequence = 6;
+        let prepared = crate::owner::prepare_native_setup(
+            &state,
+            &crate::owner::SetupTerms {
+                wallet: &key.account(),
+                agent: &agent(),
+                engine: &server(),
+                request_id: "setup-0001",
+                network: NETWORK,
+                fee_per_operation: 100,
+                starting_balance: None,
+                trustline: None,
+                funding: None,
+            },
+            created,
+        )
+        .unwrap();
+        let packet = OwnerTransaction {
+            network: prepared.network.clone(),
+            action: "native_setup".into(),
+            transaction_xdr: prepared.transaction_xdr.clone(),
+            transaction_hash: crate::unhex(&prepared.transaction_hash).unwrap(),
+            expires_at: prepared.expires_at,
+        };
+        let expected = ExpectedOwnerIntent {
+            limits: OwnerLimits {
+                network: NETWORK.into(),
+                owner: owner(),
+                next_sequence: 7,
+                max_fee_stroops: 10_000,
+                valid_until: created + 300,
+            },
+            action: OwnerAction::NativeSetup {
+                state,
+                wallet: key.account(),
+                agent: agent(),
+                engine: server(),
+                request_id: "setup-0001".into(),
+                fee_per_operation: 100,
+                starting_balance: None,
+                trustline: None,
+                funding: None,
+                created_at: created,
+            },
+        };
+        crate::owner_intent::validate_owner_transaction(&packet, &expected, created)
+            .unwrap()
+            .sign_with_wallet_key(
+                created,
+                |hash| Ok(crate::test_support::sign_digest([11; 32], hash)),
+                &key,
+            )
+            .unwrap()
+    }
+    /// What the public ledger history answers for the reads of one case, by URL.
+    fn reads(case: &Case) -> Value {
+        let state = |value: &Value| serde_json::from_value::<AccountState>(value.clone()).unwrap();
+        let owner_state = state(&case.chain["owner"]);
+        let mut reads = serde_json::Map::new();
+        reads.insert(
+            format!("{HISTORY}/accounts/{}", owner_state.address),
+            account_record(&owner_state),
+        );
+        if !case.chain["wallet"].is_null() {
+            let wallet = state(&case.chain["wallet"]);
+            reads.insert(
+                format!("{HISTORY}/accounts/{}/transactions?order=asc&limit=1", wallet.address),
+                json!({"_embedded": {"records": [{"successful": true, "envelope_xdr": signed_setup()}]}}),
+            );
+            reads.insert(
+                format!("{HISTORY}/accounts/{}", wallet.address),
+                account_record(&wallet),
+            );
+        }
+        Value::Object(reads)
+    }
+    /// The step of a case with the owner's signature, as the owner's wallet returns it.
+    fn signed_step(case: &Case) -> String {
+        let hash: [u8; 32] = crate::unhex(case.step["transactionHash"].as_str().unwrap()).unwrap();
+        crate::admin::with_source_signature(
+            NETWORK,
+            case.step["payload"].as_str().unwrap(),
+            &crate::test_support::sign_digest([11; 32], &hash),
+        )
+        .unwrap()
+    }
+
     /// The cases of the browser tests of the package and of a host: every honest step and every
-    /// changed step above, each with the owner's intent in Core's form and the page's reads.
+    /// changed step above, each with the owner's intent in Core's form, the page's reads of the
+    /// ledger and what the public ledger history answers for them. An honest step also holds
+    /// its bytes with the owner's signature. `wallet` describes the messages of the owner's
+    /// wallet extension, so that a host's test can stand for the wallet without naming it.
     /// `ALLOWIT_UPDATE_VECTORS=1` writes the file; without it the committed file must be current.
     #[test]
     fn the_fixture_of_the_browser_tests_is_current() {
@@ -1933,10 +2046,11 @@ mod tests {
                     "name": case.name,
                     "step": {"action": s["action"], "payload": s["payload"],
                         "hash": s["transactionHash"], "expiresAt": s["expiresAt"]},
-                    "intent": intent, "chain": case.chain,
+                    "intent": intent, "chain": case.chain, "reads": reads(&case),
                 });
-                if let Some(word) = word {
-                    entry["refusal"] = json!(word);
+                match word {
+                    Some(word) => entry["refusal"] = json!(word),
+                    None => entry["signed"] = json!(signed_step(&case)),
                 }
                 entry
             })
@@ -1945,6 +2059,24 @@ mod tests {
             "about": "Owner steps of the browser verifier's tests. crates/allowit-stellar/src/browser_owner.rs writes this file (ALLOWIT_UPDATE_VECTORS=1). The keys are test keys: account n is the key of the seed of 32 bytes n.",
             "network": NETWORK, "now": NOW,
             "accounts": {"owner": 11, "agent": 12, "server": 13, "other": 14, "wallet": WALLET_ACCOUNT, "issuer": 20},
+            "owner": owner(),
+            // The messages of the wallet extension: a page posts a request to its own window and the
+            // extension posts the answer with the request's id. `sign` is the request that signs a
+            // transaction: its payload field, and the fields of its answer.
+            "wallet": {
+                "request": {"source": "FREIGHTER_EXTERNAL_MSG_REQUEST", "id": "messageId"},
+                "response": {"source": "FREIGHTER_EXTERNAL_MSG_RESPONSE", "id": "messagedId"},
+                "answers": {
+                    "REQUEST_CONNECTION_STATUS": {"isConnected": true},
+                    "REQUEST_ALLOWED_STATUS": {"isAllowed": true},
+                    "REQUEST_ACCESS": {"publicKey": owner()},
+                    "REQUEST_PUBLIC_KEY": {"publicKey": owner()},
+                    "REQUEST_NETWORK_DETAILS": {"networkDetails": {"network": "TESTNET", "networkUrl": HISTORY,
+                        "networkPassphrase": crate::passphrase(NETWORK).unwrap(), "sorobanRpcUrl": ""}},
+                },
+                "sign": {"type": "SUBMIT_TRANSACTION", "payload": "transactionXdr",
+                    "answer": "signedTransaction", "signer": "signerAddress"},
+            },
             "cases": cases,
         }))
         .unwrap()

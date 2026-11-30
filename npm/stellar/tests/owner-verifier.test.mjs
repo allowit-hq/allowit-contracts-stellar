@@ -33,14 +33,9 @@ function setupEnvelope(roles, owner = key(accounts.owner)) {
 }
 /** What the network answers for one case. `change` edits the replies; every request is recorded in `asked`. */
 function ledger(t, entry, change = replies => replies) {
-  const {chain} = entry, asked = [];
-  const replies = change({
-    [`${horizon}/accounts/${chain.owner.address}`]: () => json(record(chain.owner)),
-    ...(chain.wallet ? {
-      [`${horizon}/accounts/${chain.wallet.address}`]: () => json(record(chain.wallet)),
-      [`${horizon}/accounts/${chain.wallet.address}/transactions?order=asc&limit=1`]: () => json({_embedded: {records: [{successful: true, envelope_xdr: setupEnvelope(chain.roles)}]}}),
-    } : {}),
-  });
+  // The fixture holds what the public ledger history answers for the reads of the case.
+  const asked = [];
+  const replies = change(Object.fromEntries(Object.entries(entry.reads).map(([url, body]) => [url, () => json(body)])));
   t.mock.method(globalThis, 'fetch', async url => {
     const href = String(url instanceof URL ? url.href : url);
     if (href === wasmUrl.href) return new Response(await readFile(wasmUrl));

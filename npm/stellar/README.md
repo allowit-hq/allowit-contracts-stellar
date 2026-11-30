@@ -73,8 +73,11 @@ read, the code is `network_unavailable`, and the owner tries again. No step is s
   to the owner's account only, in the wallet's asset or in the XLM that a contract wallet holds for its gas.
 
 `tests/fixtures/owner-steps.json` holds every honest step and steps with a changed destination, amount or action;
-`crates/allowit-stellar/src/browser_owner.rs` writes it (`ALLOWIT_UPDATE_VECTORS=1`). A host can use it for its own
-browser tests.
+`crates/allowit-stellar/src/browser_owner.rs` writes it (`ALLOWIT_UPDATE_VECTORS=1`). The package ships it for a
+host's own browser tests of the real element: each case holds the step, the owner's intent, what the public ledger
+history answers for the element's reads (`reads`, by URL) and, for an honest step, its bytes with the owner's
+signature (`signed`); `wallet` describes the messages of the wallet extension, so a host's test stands for the wallet
+with this data and names no rail.
 
 ### Native wallet
 

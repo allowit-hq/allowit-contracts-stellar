@@ -28,15 +28,7 @@ const {network, now, accounts} = fixture;
 const key = n => Keypair.fromRawEd25519Seed(Buffer.alloc(32, n));
 const owner = key(accounts.owner);
 const wasmUrl = new URL('../dist/owner-verifier.wasm', import.meta.url);
-const horizon = 'https://horizon-testnet.stellar.org';
 const json = (body, status = 200) => new Response(JSON.stringify(body), {status});
-const record = facts => ({
-  account_id: facts.address, sequence: String(facts.sequence),
-  thresholds: {low_threshold: facts.lowThreshold, med_threshold: facts.mediumThreshold, high_threshold: facts.highThreshold},
-  signers: [...facts.signers.map(s => ({key: s.key, weight: s.weight, type: 'ed25519_public_key'})),
-    {key: facts.address, weight: facts.masterWeight, type: 'ed25519_public_key'}],
-});
-
 /** Every node under `nodes`, in order. */
 const all = nodes => nodes.flatMap(node => [node, ...all(node.children ?? [])]);
 
@@ -45,18 +37,8 @@ const all = nodes => nodes.flatMap(node => [node, ...all(node.children ?? [])]);
  * often the wallet was asked to sign, and the status line.
  */
 async function press(t, entry, data) {
-  const {nativeSetupTransaction} = await import('../dist/native-wallet.js');
-  const wallet = key(accounts.wallet);
-  const setup = entry.chain.wallet && nativeSetupTransaction({network, owner: owner.publicKey(), sequence: '7', wallet: wallet.publicKey(),
-    agent: entry.chain.roles.agent, server: entry.chain.roles.server, funding: 50_000_000n, requestId: 'setup-0001', expiresAt: now - 86_400});
-  setup?.sign(owner, wallet);
-  const replies = {
-    [`${horizon}/accounts/${entry.chain.owner.address}`]: () => json(record(entry.chain.owner)),
-    ...(entry.chain.wallet ? {
-      [`${horizon}/accounts/${entry.chain.wallet.address}`]: () => json(record(entry.chain.wallet)),
-      [`${horizon}/accounts/${entry.chain.wallet.address}/transactions?order=asc&limit=1`]: () => json({_embedded: {records: [{successful: true, envelope_xdr: setup.toXDR()}]}}),
-    } : {}),
-  };
+  // The fixture holds what the public ledger history answers for the reads of the case.
+  const replies = Object.fromEntries(Object.entries(entry.reads).map(([url, body]) => [url, () => json(body)]));
   t.mock.method(globalThis, 'fetch', async url => {
     const href = String(url instanceof URL ? url.href : url);
     return href === wasmUrl.href ? new Response(await readFile(wasmUrl)) : replies[href]?.() ?? json({}, 404);
@@ -101,6 +83,9 @@ test('the element signs the honest step of every owner action in the wallet, onc
     assert.equal(answer.type, 'allowit-signed', `${entry.name}: ${answer.detail?.message}`);
     assert.equal(answer.detail.hash, entry.step.hash, entry.name);
     assert.equal(answer.asked, 1, entry.name);
+    // The fixture's signed bytes are the step with the owner's signature: a host's test returns them as its wallet.
+    assert.equal(answer.detail.signedPayload, entry.signed, entry.name);
+    assert.equal(signed.at(-1), entry.step.payload, entry.name);
   }
 });
 
