@@ -15,6 +15,7 @@ import type {ReviewedPolicy, WalletAsset} from '@allowit/core';
 import {canonicalNetwork, networkPassphrase} from './networks.js';
 import {horizonOrigin} from './chain-record.js';
 import {stellarAssetContract} from './stellar-asset.js';
+import {refusal} from './refusal.js';
 
 /** The action of the owner step that creates the agent's wallet account. */
 export const SET_UP_WALLET = 'set_up_wallet';
@@ -258,6 +259,40 @@ export function nativeSetupOf(payload: string, network: string): NativeSetupFact
   }
 }
 
+/** The problem type of Horizon's answer for a resource that it does not hold. */
+const HORIZON_NOT_FOUND = 'https://stellar.org/horizon-errors/not_found';
+/** Base units of an amount that Horizon reports, or null for another value. */
+const reported = (value: unknown): bigint | null => typeof value === 'string' ? stroops(value) : null;
+/**
+ * What an account can send now of XLM, in stroops: its XLM above its own reserve and what it offers for sale. Null
+ * when the account record lacks a field that the reserve and the liabilities need: a partial record could refuse an
+ * owner who can pay, or pass one who cannot, so the caller stops as for a failed read.
+ */
+export function spendableXlm(account: Record<string, unknown>): bigint | null {
+  const lines = Array.isArray(account.balances) ? account.balances.filter(object) : [];
+  const native = lines.find(entry => entry.asset_type === 'native');
+  const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
+  const balance = reported(native?.balance), selling = reported(native?.selling_liabilities);
+  const subentries = count(account.subentry_count), sponsoring = count(account.num_sponsoring), sponsored = count(account.num_sponsored);
+  if (balance === null || selling === null || subentries === null || sponsoring === null || sponsored === null) return null;
+  const entries = 2n + subentries + sponsoring - sponsored;
+  const spendable = balance - selling - (entries > 0n ? entries : 0n) * BASE_RESERVE;
+  return spendable > 0n ? spendable : 0n;
+}
+/**
+ * What an account can send now of an issued asset, in base units: its balance less what it offers for sale, and 0
+ * without a trustline. Null when the line of the asset lacks its balance or its liabilities.
+ */
+function spendableAsset(account: Record<string, unknown>, asset: Asset): bigint | null {
+  const lines = Array.isArray(account.balances) ? account.balances.filter(object) : [];
+  const held = lines.filter(entry => entry.asset_type !== 'native' && entry.asset_code === asset.getCode() && entry.asset_issuer === asset.getIssuer());
+  if (!Array.isArray(account.balances) || held.length > 1) return null;
+  if (!held.length) return 0n;
+  const balance = reported(held[0].balance), selling = reported(held[0].selling_liabilities);
+  if (balance === null || selling === null) return null;
+  return balance > selling ? balance - selling : 0n;
+}
+
 /** The roles and funding of a Native wallet account's setup. */
 export interface NativeSetupInput {
   network: string;
@@ -295,6 +330,11 @@ function signs(account: string, digest: ReturnType<Transaction['hash']>, decorat
 /**
  * Prepares the setup of the wallet account of an agent: one transaction from the owner's own sequence. The account's
  * own key is random; it signs the creation once, beside the owner, in `complete`.
+ *
+ * It first reads the owner's account, and refuses before any signature a setup that the account cannot pay for. An
+ * owner address without an account on the network is `owner_account_unfunded`. An account that cannot send the XLM
+ * that the wallet starts with and the fee of the setup, or the funding in an issued asset, is `owner_balance_low`.
+ * Each refusal is a `StepRefusal` with that code, and its message says what the owner does next.
  */
 export async function prepareNativeSetup({network, owner, agent, server, amount, asset, fetch: send = fetch}: NativeSetupInput): Promise<PreparedNativeSetup> {
   const id = canonicalNetwork(network), base = horizonOrigin(network);
@@ -302,7 +342,16 @@ export async function prepareNativeSetup({network, owner, agent, server, amount,
   const funding = stroops(amount);
   if (funding === null) throw new Error(`Enter an amount of ${assetOf(issuedAsset(asset)).symbol} with at most seven decimals.`);
   const passphrase = networkPassphrase(id);
+  const issued = issuedAsset(asset);
   const read = await send(`${base}/accounts/${owner}`, {headers: {Accept: 'application/json'}, signal: AbortSignal.timeout(15_000)}).catch(() => null);
+  // The network holds no account for an address that never received funds: Horizon answers 404 with its own
+  // not_found problem type. Any other 404, such as a proxy's, is a failed read.
+  if (read?.status === 404) {
+    const problem: unknown = await read.json().catch(() => null);
+    if (object(problem) && problem.status === 404 && problem.type === HORIZON_NOT_FOUND)
+      throw refusal('owner_account_unfunded', `The network holds no account for the owner address. Send XLM to ${owner} to create the account, then set up the wallet again.`);
+    throw new Error('The owner account could not be read from the network.');
+  }
   const account: unknown = read?.ok ? await read.json().catch(() => null) : null;
   if (!object(account) || account.account_id !== owner || typeof account.sequence !== 'string' || !/^[0-9]{1,19}$/.test(account.sequence))
     throw new Error('The owner account could not be read from the network.');
@@ -311,16 +360,38 @@ export async function prepareNativeSetup({network, owner, agent, server, amount,
   const requestId = `wallet-${hex(setupKey.rawPublicKey()).slice(0, 32)}`;
   const tx = nativeSetupTransaction({network: id, owner, sequence: account.sequence, wallet, agent, server, funding, requestId, expiresAt: Math.floor(Date.now() / 1000) + 300, asset});
   const hash = hex(tx.hash()), expiresAt = Number(tx.timeBounds?.maxTime);
+  // The owner's account pays what the wallet starts with and the fee of this transaction, and keeps its own reserve.
+  // A record without every field that the check needs establishes nothing: the setup stops as a failed read.
+  const unread = () => new Error('The balance of the owner account could not be read from the network.');
+  const spendable = spendableXlm(account), starting = walletStartingBalance(funding, issued !== null), fee = BigInt(tx.fee), needed = starting + fee;
+  if (spendable === null) throw unread();
+  if (spendable < needed) {
+    const parts = issued
+      ? `${plainDecimal(WALLET_RESERVE + TRUSTLINE_RESERVE)} XLM that the network locks in the wallet and its ${issued.getCode()} trustline, ${plainDecimal(WALLET_FEE_FLOAT)} XLM for network fees and ${plainDecimal(fee)} XLM of setup fee`
+      : `${plainDecimal(funding)} XLM of funding, ${plainDecimal(WALLET_RESERVE)} XLM that the network locks in the wallet, ${plainDecimal(WALLET_FEE_FLOAT)} XLM for the fees of your own steps and ${plainDecimal(fee)} XLM of setup fee`;
+    throw refusal('owner_balance_low', `The owner account can spend ${plainDecimal(spendable)} XLM above its own reserve, and this setup needs ${plainDecimal(needed)} XLM: ${parts}. Add XLM to the owner account${issued ? '' : ' or lower the funding'}, then set up the wallet again.`);
+  }
+  // The owner's account also pays the funding of a wallet of an issued asset. The issuer of an asset pays it without a balance.
+  if (issued && funding > 0n && issued.getIssuer() !== owner) {
+    const held = spendableAsset(account, issued);
+    if (held === null) throw unread();
+    if (held < funding)
+      throw refusal('owner_balance_low', `The owner account can send ${plainDecimal(held)} ${issued.getCode()}, and this setup funds the wallet with ${plainDecimal(funding)} ${issued.getCode()}. Add ${issued.getCode()} to the owner account or lower the funding, then set up the wallet again.`);
+  }
   return {
     wallet,
     step: {action: SET_UP_WALLET, payload: tx.toXDR(), hash, expiresAt},
     complete(ownerSigned: string): string {
       const signed = TransactionBuilder.fromXDR(ownerSigned, passphrase);
-      if ('innerTransaction' in signed || !currentEnvelope(ownerSigned) || hex(signed.hash()) !== hash || signed.signatures.length !== 1) throw new Error('The wallet returned another transaction. Nothing was sent.');
+      if ('innerTransaction' in signed || !currentEnvelope(ownerSigned) || hex(signed.hash()) !== hash)
+        throw refusal('wallet_signed_other_transaction', 'The wallet returned another transaction than this setup. The setup was not saved or sent; sign the setup again.');
+      if (signed.signatures.length !== 1)
+        throw refusal('wallet_signing_failed', `The wallet returned the setup with ${signed.signatures.length} signatures, and it takes the owner account's one signature. The setup was not saved or sent; sign the setup again.`);
       // The one signature must be the owner's: the transaction hash leaves signatures out, so another key's signature
-      // would pass the check above and the network would refuse the setup.
+      // would pass the check above and the network would refuse the setup. The bytes show that the owner's signature
+      // is absent; they do not show who signed.
       if (!signs(owner, signed.hash(), signed.signatures[0]))
-        throw new Error('The wallet signed with another account than the owner. Nothing was saved or sent; sign with the owner account.');
+        throw refusal('wallet_signing_failed', 'The signature that the wallet returned is not the owner account\'s signature of this setup. The setup was not saved or sent; select the owner account in the wallet and sign again.');
       signed.sign(setupKey);
       return signed.toXDR();
     },
@@ -375,15 +446,16 @@ const assetLabel = (asset: NativeWalletAsset) => asset.issuer === null ? asset.s
  * Core's `keypairSetup.checkAsset`. `payload` is signed setup bytes, which must set up a wallet of that asset, or the
  * funding step that the server prepared, which must pay the wallet in it, in the encoding that the rail builds. Throws
  * an error whose `code` is `asset_mismatch` otherwise, for a payload that is neither, and when `asset` is no Stellar
- * asset. The check is of the asset only.
+ * asset. The check is of the asset only. It signs and sends nothing, and its texts say nothing of the steps before it:
+ * the SDK also calls it on a setup that the owner has just signed.
  */
 export function checkNativeAsset(payload: string, network: string, asset?: NativeWalletAsset | null | undefined): void {
-  const refused = (message: string) => Object.assign(new Error(message), {code: 'asset_mismatch'});
+  const refused = (message: string) => refusal('asset_mismatch', message);
   let issued: Asset | null;
   try {
     issued = issuedAsset(asset);
   } catch {
-    throw refused('The asset of the reviewed policy is not a Stellar asset. Nothing was signed; a saved setup stays saved.');
+    throw refused('The asset of the reviewed policy is not a Stellar asset. This check sent nothing; a saved setup stays saved.');
   }
   const expected = assetOf(issued);
   const setup = signedNativeSetupOf(payload, network);
@@ -393,10 +465,10 @@ export function checkNativeAsset(payload: string, network: string, asset?: Nativ
     return;
   }
   const funding = nativeFundingAssetOf(payload, network);
-  if (!funding) throw refused('These bytes are neither a signed wallet setup nor a wallet funding step of this network, so their asset cannot be read. Nothing was signed; a saved setup stays saved.');
+  if (!funding) throw refused('These bytes are neither a signed wallet setup nor a wallet funding step of this network, so their asset cannot be read. This check sent nothing; a saved setup stays saved.');
   const builds = issued ?? Asset.native();
   if (!funding.equals(builds) || funding.getAssetType() !== builds.getAssetType())
-    throw refused(`The funding step pays in ${assetLabel(assetOf(funding.isNative() ? null : funding))}, and the reviewed policy pays in ${assetLabel(expected)}. Nothing was signed.`);
+    throw refused(`The funding step pays in ${assetLabel(assetOf(funding.isNative() ? null : funding))}, and the reviewed policy pays in ${assetLabel(expected)}. This funding step is unsigned; do not sign it.`);
 }
 
 /** Sends signed setup bytes to Horizon. The ledger of the successful transaction, or null without a certain answer. */
