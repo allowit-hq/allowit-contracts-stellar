@@ -790,11 +790,7 @@ impl OwnerClient {
         let response = match submit() {
             // The server holds no such approval any more, or the approval expired, and none
             // settled: prepare the same update again and submit the retained signature for it.
-            Err(error)
-                if resumed
-                    && (error.status == Some(404)
-                        || error.api_code.as_deref() == Some("owner_transaction_expired")) =>
-            {
+            Err(error) if resumed && approval_gone(&error) => {
                 prepare()?;
                 submit()
             }
@@ -2389,6 +2385,14 @@ fn verify_original_signature(
     checked(native::signing::verify_digest(owner, hash, signature))
 }
 
+/// Whether the server states that it holds no approval to settle: it has none under this ID
+/// (404), or the approval expired. A server error leaves the outcome unknown whatever code it
+/// names, so it is no such statement.
+fn approval_gone(error: &Error) -> bool {
+    error.code != Error::uncertain("").code
+        && (error.status == Some(404)
+            || error.api_code.as_deref() == Some("owner_transaction_expired"))
+}
 /// The error of a refused or unanswered owner request that changes state. A typed server answer
 /// keeps its code, status, text and details. An answer that leaves the outcome unknown is
 /// uncertain and names what to keep (`keep`): no answer and an untyped answer have only
@@ -2478,6 +2482,23 @@ mod submit_refusal_tests {
         ));
         assert_eq!(unsent.code, crate::provider::NETWORK_UNAVAILABLE);
         assert_eq!(unsent.api_code.as_deref(), Some("network_unavailable"));
+    }
+    /// A resumed approval is prepared again only on the server's own statement that it holds
+    /// none. A server error that names the same code leaves the outcome unknown.
+    #[test]
+    fn only_a_decided_answer_states_that_the_approval_is_gone() {
+        let expired = Error::refused(409, "owner_transaction_expired", "The approval expired");
+        assert!(approval_gone(&expired));
+        assert!(approval_gone(&Error::api(404, "Owner request was refused")));
+        let mut unknown = Error::refused(503, "owner_transaction_expired", "The approval expired");
+        unknown.code = Error::uncertain("").code;
+        assert!(!approval_gone(&unknown));
+        assert!(!approval_gone(&Error::uncertain("transport")));
+        assert!(!approval_gone(&Error::refused(
+            409,
+            "owner_transaction_settled",
+            "Settled"
+        )));
     }
     /// TASK-1333: Core gives a typed server error of a state-changing request as an uncertain
     /// error with the server's status, code, text and details. Each state-changing owner request
