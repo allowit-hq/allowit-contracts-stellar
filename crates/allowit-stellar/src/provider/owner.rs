@@ -168,6 +168,41 @@ fn deploy_native(
         &request,
     )?)
 }
+/// A Native wallet's asset in Core's terms: an issued asset by its code and issuer, and XLM for
+/// a wallet that holds the network's own asset. The asset lookup answers with it, and the setup
+/// compares it with the asset that the owner confirmed.
+fn wallet_asset(asset: Option<&crate::owner::Trustline>) -> owner::NativeWalletAsset {
+    match asset {
+        Some(asset) => owner::NativeWalletAsset {
+            symbol: asset.code.clone(),
+            issuer: Some(asset.issuer.clone()),
+        },
+        None => owner::NativeWalletAsset {
+            symbol: "XLM".into(),
+            issuer: None,
+        },
+    }
+}
+/// The asset that the owner confirmed for a setup, checked as the caller's own value: XLM
+/// without an issuer, or an issued Stellar asset that a wallet can hold. An amount without a
+/// confirmed asset is refused by Core's rule. `None` is a setup whose owner confirmed no asset.
+fn confirmed_asset<'a>(r: &owner::Setup<'a>) -> Result<Option<&'a owner::NativeWalletAsset>> {
+    let Some(asset) = r.confirmed_asset()? else {
+        return Ok(None);
+    };
+    let valid = match asset.issuer.as_deref() {
+        None => asset.symbol == "XLM",
+        Some(issuer) => {
+            asset.symbol != "XLM" && crate::asset_from_identity(&asset.symbol, Some(issuer)).is_ok()
+        }
+    };
+    if !valid {
+        return Err(Error::usage(
+            "The confirmed asset is XLM without an issuer, or the code of an issued Stellar asset with its issuer's G account",
+        ));
+    }
+    Ok(Some(asset))
+}
 /// The setup of [`OwnerProvider::setup`]. `open` opens the runtime of the owner's RPC endpoint
 /// after the checks of the caller's own values.
 pub(crate) fn set_up(
@@ -183,10 +218,11 @@ pub(crate) fn set_up(
     let funding = r.amount.map(setup_funding).transpose()?;
     let fee_per_operation = fee(r.fee_per_operation)?;
     let network = setup_network(cx)?;
-    // The caller's own values are checked first, the RPC endpoint and the network that it
-    // serves among them: a setup that must fail asks the owner for no sign-in, opens no
-    // journal and asks the server nothing. The wallet asset is checked after the server's
-    // template names it.
+    // The caller's own values are checked first, the confirmed asset, the RPC endpoint and the
+    // network that it serves among them: a setup that must fail asks the owner for no sign-in,
+    // opens no journal and asks the server nothing. The wallet asset is checked after the
+    // server's template names it.
+    confirmed_asset(r)?;
     let request = |asset| SetupRequest {
         network: network.into(),
         owner: cx.signer.address().into(),
@@ -210,12 +246,21 @@ pub(crate) fn set_up(
     // template request hold no lock, so a slow server holds up no payment and no recovery
     // of the same journal. The workflow opens the journal again and checks the request
     // identity, the asset included, against whatever the journal retains by then.
+    // The setup signs and resumes only for the asset that the owner confirmed. The asset of
+    // the request is compared here, once: the request identity and the validation of the
+    // setup transaction bind every later step of the run to that asset. A retained signed
+    // setup of another asset is neither sent nor settled by this run, and the template of
+    // another asset leaves nothing retained and no transaction signed.
     let retained = workflow::retained_setup_asset(&(cx.store)()?, r.request_id)?;
     let (asset, session) = match retained {
-        Some(asset) => (asset, None),
+        Some(asset) => {
+            r.check_asset(owner::SetupAsset::Signed(&wallet_asset(asset.as_ref())))?;
+            (asset, None)
+        }
         None => {
             let client = client(cx)?;
             let asset = client.native_wallet_asset(network, (cx.clock)()?)?;
+            r.check_asset(owner::SetupAsset::Template(&wallet_asset(asset.as_ref())))?;
             (asset, Some(client))
         }
     };
@@ -370,16 +415,7 @@ impl OwnerProvider for Owner {
         super::runtime::owner::check_roles(&[cx.signer.address(), cx.authority.public_key()])?;
         let asset = client(cx)?.native_wallet_asset(network, (cx.clock)()?)?;
         super::runtime::owner::check_wallet_asset(asset.as_ref())?;
-        Ok(match asset {
-            Some(asset) => owner::NativeWalletAsset {
-                symbol: asset.code,
-                issuer: Some(asset.issuer),
-            },
-            None => owner::NativeWalletAsset {
-                symbol: "XLM".into(),
-                issuer: None,
-            },
-        })
+        Ok(wallet_asset(asset.as_ref()))
     }
     fn setup(&self, cx: &Context<'_>, r: owner::Setup<'_>) -> Result<serde_json::Value> {
         set_up(cx, &r, &runtime)
@@ -677,10 +713,9 @@ mod storage_boundary_tests {
             symbol: "XLM".into(),
             issuer: None,
         };
-        let setup =
-            |networks, agent: &str, request_id: &str, amount: Option<&str>| {
-                setup_of(networks, agent, request_id, amount, Some(&xlm))
-            };
+        let setup = |networks, agent: &str, request_id: &str, amount: Option<&str>| {
+            setup_of(networks, agent, request_id, amount, Some(&xlm))
+        };
         let id = "setup-invalid-001";
         for (selected, canonical) in [
             ("stellar:testnet", "stellar:testnet"),

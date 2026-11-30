@@ -830,11 +830,7 @@ fn a_setup_signs_no_transaction_when_the_template_asset_differs_from_the_confirm
             server.state.lock().unwrap().registrations.len(),
         )
     };
-    for (template, asset) in [
-        (&usdc, &xlm),
-        (&xlm, &usdc),
-        (&usdc, &other_issuer),
-    ] {
+    for (template, asset) in [(&usdc, &xlm), (&xlm, &usdc), (&usdc, &other_issuer)] {
         for amount in [Some("20"), None] {
             let (outcome, signatures, sent, kept, registered) = run(template, Some(asset), amount);
             let refused = outcome.unwrap_err();
