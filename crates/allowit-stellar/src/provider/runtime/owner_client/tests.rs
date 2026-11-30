@@ -1078,6 +1078,7 @@ fn funded_wallet_receipt_and_restart_preserve_exact_signed_bytes_and_single_owne
 #[test]
 #[cfg_attr(not(feature = "e2e"), ignore = "end-to-end: run with --features e2e")]
 fn a_refused_owner_preparation_keeps_the_servers_code_and_text_and_its_workflow_resumes() {
+    const HELD: &str = "Every sending account of this server is sending an operation. Nothing was prepared. Send the request again in a few seconds.";
     let selected = selection();
     let now = wire::now();
     let mut plan = wire::Plan::new(&account(11));
@@ -1091,6 +1092,9 @@ fn a_refused_owner_preparation_keeps_the_servers_code_and_text_and_its_workflow_
             json!({"error":"The policy was built with another Core release. Approve it again.",
                 "code":"policy_build_identity_changed","details":{"reason":"Core 0.19.1"}}),
         ),
+        // Every sending account of the server is held: a server error with the server's code
+        // and its advice. The outcome of a server error is unknown to this client.
+        (503, json!({"error":HELD,"code":"sending_unavailable"})),
         // A server error without a code leaves the outcome unknown.
         (503, json!({"error":"upstream"})),
     ];
@@ -1135,6 +1139,13 @@ fn a_refused_owner_preparation_keeps_the_servers_code_and_text_and_its_workflow_
         "{typed}"
     );
     assert_eq!(typed.detail("reason"), Some("Core 0.19.1"));
+    let held = fund().unwrap_err();
+    assert_eq!((held.code, held.status), (5, Some(503)));
+    assert_eq!(held.api_code.as_deref(), Some("sending_unavailable"));
+    assert_eq!(
+        held.message,
+        format!("Allowit returned HTTP 503: {HELD} (retain this workflow ID)")
+    );
     let untyped = fund().unwrap_err();
     assert_eq!(
         (
@@ -1148,13 +1159,13 @@ fn a_refused_owner_preparation_keeps_the_servers_code_and_text_and_its_workflow_
             "Owner preparation is unavailable; retain this workflow ID"
         )
     );
-    // Neither refusal signed or submitted anything.
+    // No refusal signed or submitted anything.
     assert_eq!(signer.calls.load(Ordering::SeqCst), prior);
     assert_eq!(server.calls("/api/native/owner/submit"), 0);
     // The same workflow ID continues with the step that the server then prepares.
     assert_eq!(fund().unwrap().state, "funded");
     assert_eq!(signer.calls.load(Ordering::SeqCst), prior + 1);
-    assert_eq!(server.calls("/api/native/owner/prepare"), 3);
+    assert_eq!(server.calls("/api/native/owner/prepare"), 4);
 }
 
 #[cfg(unix)]

@@ -208,8 +208,6 @@ status, text and `details`. A typed refusal such as `owner_transaction_expired` 
 certain (exit 4). `owner_transaction_pending`, no answer and a server error are uncertain (exit 5): a typed server
 error, such as a 503 `sending_unavailable`, keeps the server's code and text and names the workflow ID to keep, and an
 answer without a code has the rail's own text. `network_unavailable` with `details.retry = "same_request_id"` is exit 7.
-The owner session of Core gives a typed server error its code from the Core revision that keeps it; an earlier Core
-gives it without a code.
 
 ## Paid services (x402)
 
