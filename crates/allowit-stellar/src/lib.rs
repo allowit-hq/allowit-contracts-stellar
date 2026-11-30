@@ -1077,6 +1077,9 @@ pub const NATIVE_MAX_FEE_STROOPS: u32 = 1_000_000;
 /// operation writes a persistent replay entry and extends it to the network's longest lifetime;
 /// on testnet on 2026-10-31 that rent made a Common wallet transfer cost 2645894 stroops.
 pub const POLICY_WALLET_MAX_FEE_STROOPS: u32 = 10_000_000;
+/// The fee ceiling of the creation of a policy wallet and of a renewal of its lifetime, in
+/// stroops (200 XLM): the simulated resource fee of a creation, with its rent, is within it.
+pub const DEPLOYMENT_MAX_FEE_STROOPS: u32 = 2_000_000_000;
 /// The highest installed fee ceiling of a custody route.
 pub fn max_fee_ceiling(route: &WalletRoute) -> u32 {
     match route {

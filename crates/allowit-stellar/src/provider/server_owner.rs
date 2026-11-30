@@ -177,7 +177,7 @@ pub fn fee_bounds() -> crate::host::runtime::owner::FeeBounds {
         minimum: 100,
         maximum_execution: u64::from(native::max_fee_ceiling(&WalletRoute::PolicyWallet)),
         default_execution: 5_000_000,
-        default_deployment: 2_000_000_000,
+        default_deployment: u64::from(native::DEPLOYMENT_MAX_FEE_STROOPS),
         decimals: 7,
         native_symbol: "XLM".into(),
     }

@@ -237,6 +237,22 @@ pub enum OwnerAction {
         deployment: Box<admin::PolicyDeployment>,
         version: u64,
     },
+    /// Exactly one `set_pause` call on the selected policy wallet: `paused` at `version`, the
+    /// wallet's next deployment version. The call changes no role, code or value and moves no
+    /// funds, so the transaction source alone authorizes it.
+    SetPause {
+        wallet: String,
+        paused: bool,
+        version: u32,
+    },
+    /// Exactly one `recover` call on the selected policy wallet: `amount` of `token` leaves the
+    /// wallet for `recipient`. The transaction source alone authorizes it.
+    Recover {
+        wallet: String,
+        token: String,
+        recipient: String,
+        amount: i128,
+    },
     /// The exact creation of one agent's wallet account, reconstructed from the caller-observed
     /// owner account. No server-provided signer or threshold is accepted as expected intent.
     NativeSetup {
@@ -266,12 +282,16 @@ pub enum OwnerAction {
     },
 }
 impl OwnerAction {
-    fn name(&self) -> &'static str {
+    /// The rail's name of the step of this action.
+    pub(crate) fn name(&self) -> &'static str {
         match self {
             Self::CreateWallet { .. } => "create_wallet",
             Self::Fund { .. } => "fund",
             Self::Extend { .. } => "extend",
             Self::UpdatePolicy { .. } => "update_params",
+            Self::SetPause { paused: true, .. } => "pause",
+            Self::SetPause { paused: false, .. } => "resume",
+            Self::Recover { .. } => "withdraw",
             Self::NativeSetup { .. } => "native_setup",
             Self::Wallet { action, .. } => action.name(),
         }
@@ -578,6 +598,39 @@ fn validate_host(
     action: &OwnerAction,
     invoke: &InvokeHostFunctionOp,
 ) -> Result<()> {
+    let exact = exact_host(limits, action)?;
+    if invoke.host_function != exact
+        || invoke.auth.len() != 1
+        || invoke.auth[0].credentials != SorobanCredentials::SourceAccount
+    {
+        return Err(match action {
+            OwnerAction::CreateWallet { .. } => {
+                "Owner creation differs from the complete selected constructor and funding"
+            }
+            OwnerAction::Fund { .. } => "Owner funding differs from the exact selected transfer",
+            OwnerAction::UpdatePolicy { .. } => {
+                "Owner update differs from the exact selected policy packet"
+            }
+            OwnerAction::SetPause { .. } => {
+                "Owner pause differs from the exact call on the selected wallet"
+            }
+            _ => "Owner recovery differs from the exact call on the selected wallet",
+        }
+        .into());
+    }
+    admin::validate_auth(&limits.network, &exact, &invoke.auth, None)
+}
+
+/// The one host function that the owner signs for `action`: the exact contract, function and
+/// arguments of the caller's intent. Only the actions that call a contract have one.
+pub(crate) fn exact_host(limits: &OwnerLimits, action: &OwnerAction) -> Result<HostFunction> {
+    let call = |contract: &str, function: &str, args: Vec<ScVal>| -> Result<HostFunction> {
+        Ok(HostFunction::InvokeContract(InvokeContractArgs {
+            contract_address: address(contract)?,
+            function_name: ScSymbol(function.try_into().map_err(err)?),
+            args: args.try_into().map_err(err)?,
+        }))
+    };
     match action {
         OwnerAction::CreateWallet {
             config,
@@ -596,17 +649,6 @@ fn validate_host(
                     "Wallet address differs from the caller-selected creation preimage".into(),
                 );
             }
-            // The deployer is the contract that the transaction calls; it holds no authority, so
-            // only the exact creation and funding below can run under the owner's signature.
-            let HostFunction::InvokeContract(call) = &invoke.host_function else {
-                return Err("Owner creation goes through the deployer".into());
-            };
-            if call.contract_address != address(&admin::deployer_address(&limits.network)?)? {
-                return Err(
-                    "Owner creation goes through another contract than the network's deployer"
-                        .into(),
-                );
-            }
             let mut items = Vec::new();
             for (asset, amount) in funding {
                 Contract::from_string(asset).map_err(err)?;
@@ -619,10 +661,12 @@ fn validate_host(
                         .map_err(err)?,
                 )));
             }
-            let exact = HostFunction::InvokeContract(InvokeContractArgs {
-                contract_address: call.contract_address.clone(),
-                function_name: ScSymbol("deploy".try_into().map_err(err)?),
-                args: vec![
+            // The deployer is the contract that the transaction calls; it holds no authority, so
+            // only the exact creation and funding below can run under the owner's signature.
+            call(
+                &admin::deployer_address(&limits.network)?,
+                "deploy",
+                vec![
                     ScVal::Address(address(&limits.owner)?),
                     value_bytes(&config.module_digest)?,
                     value_bytes(salt)?,
@@ -630,17 +674,8 @@ fn validate_host(
                         constructor.constructor_args()?.try_into().map_err(err)?,
                     )),
                     ScVal::Vec(Some(items.try_into().map_err(err)?)),
-                ]
-                .try_into()
-                .map_err(err)?,
-            });
-            if invoke.host_function != exact || invoke.auth.len() != 1 {
-                return Err(
-                    "Owner creation differs from the complete selected constructor and funding"
-                        .into(),
-                );
-            }
-            admin::validate_auth(&limits.network, &exact, &invoke.auth, None)?;
+                ],
+            )
         }
         OwnerAction::Fund {
             asset,
@@ -653,24 +688,15 @@ fn validate_host(
             if from != &limits.owner || from == to || *amount <= 0 {
                 return Err("Owner funding source, destination or amount is invalid".into());
             }
-            let exact = HostFunction::InvokeContract(InvokeContractArgs {
-                contract_address: address(asset)?,
-                function_name: ScSymbol("transfer".try_into().map_err(err)?),
-                args: vec![
+            call(
+                asset,
+                "transfer",
+                vec![
                     ScVal::Address(address(from)?),
                     ScVal::Address(address(to)?),
                     i128_value(*amount),
-                ]
-                .try_into()
-                .map_err(err)?,
-            });
-            if invoke.host_function != exact
-                || invoke.auth.len() != 1
-                || invoke.auth[0].credentials != SorobanCredentials::SourceAccount
-            {
-                return Err("Owner funding differs from the exact selected transfer".into());
-            }
-            admin::validate_auth(&limits.network, &exact, &invoke.auth, None)?;
+                ],
+            )
         }
         OwnerAction::UpdatePolicy {
             wallet,
@@ -681,26 +707,52 @@ fn validate_host(
             if deployment.owner != limits.owner || deployment.wasm_hash.is_some() {
                 return Err("Owner update must keep the owner and the installed code".into());
             }
-            let exact = HostFunction::InvokeContract(InvokeContractArgs {
-                contract_address: address(wallet)?,
-                function_name: ScSymbol("deploy_policy".try_into().map_err(err)?),
-                args: vec![deployment.scval(allowit_core::admin::DeploymentVersion(*version))?]
-                    .try_into()
-                    .map_err(err)?,
-            });
-            if invoke.host_function != exact
-                || invoke.auth.len() != 1
-                || invoke.auth[0].credentials != SorobanCredentials::SourceAccount
-            {
-                return Err("Owner update differs from the exact selected policy packet".into());
+            call(
+                wallet,
+                "deploy_policy",
+                vec![deployment.scval(allowit_core::admin::DeploymentVersion(*version))?],
+            )
+        }
+        OwnerAction::SetPause {
+            wallet,
+            paused,
+            version,
+        } => {
+            Contract::from_string(wallet).map_err(err)?;
+            if *version == 0 {
+                return Err("A pause targets the wallet's next deployment version".into());
             }
-            admin::validate_auth(&limits.network, &exact, &invoke.auth, None)?;
+            call(
+                wallet,
+                "set_pause",
+                vec![ScVal::Bool(*paused), ScVal::U32(*version)],
+            )
+        }
+        OwnerAction::Recover {
+            wallet,
+            token,
+            recipient,
+            amount,
+        } => {
+            Contract::from_string(wallet).map_err(err)?;
+            Contract::from_string(token).map_err(err)?;
+            if recipient == wallet || *amount <= 0 {
+                return Err("Owner recovery recipient or amount is invalid".into());
+            }
+            call(
+                wallet,
+                "recover",
+                vec![
+                    ScVal::Address(address(token)?),
+                    ScVal::Address(address(recipient)?),
+                    i128_value(*amount),
+                ],
+            )
         }
         OwnerAction::NativeSetup { .. }
         | OwnerAction::Wallet { .. }
-        | OwnerAction::Extend { .. } => unreachable!(),
+        | OwnerAction::Extend { .. } => Err("This owner action calls no contract".into()),
     }
-    Ok(())
 }
 
 /// Validate every deployment metadata field as well as its complete transaction. This adapter
