@@ -68,9 +68,9 @@ read, the code is `network_unavailable`, and the owner tries again. No step is s
   contract, the function and each argument of a contract call, or each operation of a wallet account's step, with
   the owner's next sequence number, a fee within the rail's ceiling of the action and a time bound of at most five
   minutes. Wallet code is the rail's own build for Simple and Standard, and the owner's build (`codeHash`) for Custom.
-- The step states only what the service chooses within those bounds: the creation salt, the server's own key, the gas
-  cap (within the rail's ceiling), a deployment version, a lifetime target and the amount of a return. A return goes
-  to the owner's account only, in the wallet's asset or in the XLM that a contract wallet holds for its gas.
+- The step states only what the service chooses within those bounds: the creation salt, the server's own key, the
+  gas cap (within the rail's ceiling), a deployment version, a lifetime target and the amount of a return. A return
+  goes to the owner's account only, in the wallet's asset or in the XLM that a contract wallet holds for its gas.
 
 `tests/fixtures/owner-steps.json` holds every honest step and steps with a changed destination, amount or action;
 `crates/allowit-stellar/src/browser_owner.rs` writes it (`ALLOWIT_UPDATE_VECTORS=1`). The package ships it for a
