@@ -180,11 +180,17 @@ the engine's refusal of a preparation or submission, with the engine's message. 
 reads the status within the wait, because only the status proves that the engine sent nothing. A 409 without a code,
 from an engine that does not type its conflicts, is read as `operation_unresolved`.
 
-Server replies are read strictly where they hold signed or bound data: `prepared`, `operation`, `signedOperation`
-and `receipt` of an execute reply, the `runtime.instanceBinding` of a policy, a `config`, an owner `step` and a
-public wallet profile refuse an unknown field. Their top-level reply objects accept `walletKind`, and an execute or
-status reply accepts `paymentLimits`. The reply of the limits route is display data and accepts every other field. A public wallet
-profile accepts a top-level `walletKind` only when it is the kind that its `config` binds.
+Server replies are read strictly where they hold the packets that a key signs or that bind a receipt: `prepared` and
+`signedOperation` of an execute reply, the `runtime.instanceBinding` of a policy, a `config`, an owner `step` and a
+public wallet profile refuse an unknown field. A field that a client cannot read is a field that it cannot check before
+it signs. Their top-level reply objects accept `walletKind`.
+
+An execute or status reply, its `operation` and its `receipt` accept a field that the client does not know, so a client
+that is installed before a server adds a field still reads a confirmed payment. The client does not read such a field. It
+verifies each field that it uses: the receipt's transaction hash, status, ledger, envelope and result against the packet
+that it signed. `VerifiedReceipt` accepts an unknown field in every reader, also in a retained packet of the server. The
+reply of the limits route is display data and accepts every other field. A public wallet profile accepts a top-level
+`walletKind` only when it is the kind that its `config` binds.
 
 Generation sends the owner's wallet kind as the top-level `walletKind` of the request and keeps the top-level
 `walletKind` of the returned policy. A typed refusal such as `wallet_kind_unsupported` keeps its `details`.

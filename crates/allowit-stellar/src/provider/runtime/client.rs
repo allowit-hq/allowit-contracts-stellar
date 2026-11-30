@@ -184,17 +184,23 @@ struct Endpoints {
     execute: String,
     status: String,
 }
+/// An execute or status reply of the engine.
+///
+/// The reply, its `operation` and its `receipt` accept a field that this client does not know,
+/// so a client built before a server adds one still reads the reply. Such a field is not read:
+/// the engine's `settlement`, `explorer`, `walletKind` and `paymentLimits` are among them (this
+/// client reports the settlement of the receipt that it verified, builds its own explorer link,
+/// takes the kind from the profile and reads per-payment limits from the limits route, see
+/// [`wallet_limits`]). `prepared` and `signedOperation` stay strict: they are the packets that
+/// the agent signs and that bind the receipt, and a field that this client cannot read is a field
+/// that it cannot check.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 struct Response {
     prepared: PreparedOperation,
     operation: Operation,
     signed_operation: Option<SignedOperation>,
     receipt: Option<sdk::rpc::VerifiedReceipt>,
-    /// The engine's own settlement report. This client reports the settlement of the receipt
-    /// that it verified, so the value is accepted and not read.
-    #[serde(default, rename = "settlement")]
-    _settlement: Option<serde::de::IgnoredAny>,
     /// The fee that the spending limits count for this operation, in the installed asset. The
     /// engine sends it and `limits` for [`REPORTS`]. Both are engine statements with no chain
     /// proof; [`reported`] and [`reported_limits`] admit them as display data.
@@ -202,16 +208,6 @@ struct Response {
     fee_charged: Option<serde_json::Value>,
     #[serde(default)]
     limits: Option<serde_json::Value>,
-    /// Engine links and the wallet kind are accepted and not read: the rail builds its own
-    /// explorer link, and the profile binds the kind.
-    #[serde(default, rename = "explorer")]
-    _explorer: Option<serde::de::IgnoredAny>,
-    #[serde(default, rename = "walletKind")]
-    _wallet_kind: Option<serde::de::IgnoredAny>,
-    /// Per-payment limits are accepted and not read here: the limits route reports them. See
-    /// [`wallet_limits`].
-    #[serde(default, rename = "paymentLimits")]
-    _payment_limits: Option<serde::de::IgnoredAny>,
     /// What the payment bought, as the engine recorded it with the operation: the resource and
     /// the seller's challenge. An engine statement with no chain proof; see [`recorded`].
     #[serde(default)]
@@ -227,7 +223,7 @@ struct Response {
     lapsed: bool,
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 struct Operation {
     id: String,
     status: OperationStatus,
@@ -476,6 +472,19 @@ fn uncertain(error: Error) -> Error {
         code: Error::uncertain("").code,
         ..error
     }
+}
+/// The engine's 2xx answer of an execute or status call, as this client reads it.
+fn answered(body: &[u8]) -> Result<Response> {
+    let mut parsed: Response = serde_json::from_slice(body).map_err(|_| {
+        Error::uncertain("Invalid Stellar response; recover the original request ID")
+    })?;
+    // A payment authorization of either custody form can lapse without a transaction.
+    parsed.released = (parsed.prepared.config.route == WalletRoute::PolicyWallet
+        || parsed.prepared.payment_authorization.is_some())
+        && parsed.operation.status == OperationStatus::Failed
+        && parsed.receipt.is_none();
+    parsed.operation.status = projected(&parsed.prepared, parsed.operation.status);
+    Ok(parsed)
 }
 /// What one engine call returned.
 enum Sent {
@@ -734,16 +743,7 @@ impl Client {
         if !(200..300).contains(&status) {
             return Err(refusal(status, &body));
         }
-        let mut parsed: Response = serde_json::from_slice(&body).map_err(|_| {
-            Error::uncertain("Invalid Stellar response; recover the original request ID")
-        })?;
-        // A payment authorization of either custody form can lapse without a transaction.
-        parsed.released = (parsed.prepared.config.route == WalletRoute::PolicyWallet
-            || parsed.prepared.payment_authorization.is_some())
-            && parsed.operation.status == OperationStatus::Failed
-            && parsed.receipt.is_none();
-        parsed.operation.status = projected(&parsed.prepared, parsed.operation.status);
-        Ok(Some(parsed))
+        answered(&body).map(Some)
     }
     /// Send one request with the agent proof of exactly `path` and `body`. `query` is outside
     /// the proof.
@@ -2593,13 +2593,6 @@ mod native_revalidation_tests {
             assert_eq!(reported_limits(&invalid, &installed), None, "{invalid}");
         }
         assert_eq!(reported_limits(&json!([]), &installed), Some(Vec::new()));
-        // An unknown field is still refused.
-        assert!(
-            serde_json::from_value::<Response>(
-                json!({"prepared":p,"operation":operation,"extra":1})
-            )
-            .is_err()
-        );
     }
     #[test]
     fn a_confirmed_transfer_reports_its_one_debit_in_the_installed_unit() {
@@ -3453,6 +3446,104 @@ mod native_revalidation_tests {
         client.settle(&mut r, Some(&record)).unwrap();
         assert_eq!(r.operation.status, OperationStatus::SubmissionUnknown);
         assert!(!journaled(&client, "released-001", Some(record), &r).lapsed);
+    }
+    /// TASK-1285: a server that is newer than this client adds a field to the reply, to its
+    /// `operation` or to its `receipt`. The client reads the reply and still verifies the fields
+    /// that it uses: a receipt of another transaction or another ledger state is refused as
+    /// before, and so is a reply without a field that the client needs.
+    #[test]
+    fn a_reply_with_a_field_of_a_later_server_is_read_and_its_known_fields_are_verified() {
+        use stellar_xdr::{
+            Limits, TransactionResult, TransactionResultExt, TransactionResultResult, WriteXdr,
+        };
+        let signed: SignedOperation = serde_json::from_value(fixture()["signed"].clone()).unwrap();
+        let signed = crate::test_support::policy_sealed(&signed);
+        let result = TransactionResult {
+            fee_charged: 100,
+            result: TransactionResultResult::TxFailed(Default::default()),
+            ext: TransactionResultExt::V0,
+        };
+        let receipt = sdk::rpc::VerifiedReceipt {
+            transaction_hash: signed.transaction_hash,
+            status: OperationStatus::Failed,
+            ledger: 777,
+            envelope_xdr: signed.transaction_xdr.clone(),
+            result_xdr: result.to_xdr_base64(Limits::none()).unwrap(),
+            settles: None,
+            closed_at: Some(1_795_028_239),
+        };
+        let reply = json!({"prepared":signed.prepared,"signedOperation":signed,
+            "operation":{"id":"later-server-001","status":OperationStatus::SubmissionUnknown,
+                "transactionHash":sdk::hex(&receipt.transaction_hash)},
+            "receipt":receipt});
+        let read = |reply: &serde_json::Value| {
+            answered(&serde_json::to_vec(reply).unwrap()).and_then(|response| {
+                validate_response_receipt(&response)?;
+                Ok(response)
+            })
+        };
+        // The reply as this client's own rail writes it.
+        assert_eq!(read(&reply).unwrap().receipt.unwrap(), receipt);
+        // A later server adds a field at each level that holds no signed packet.
+        let mut later = reply.clone();
+        later["receipt"]["finalizedAt"] = json!(1_795_028_240_u64);
+        later["operation"]["attempt"] = json!(2);
+        later["settledBy"] = json!({"account":"later"});
+        let response = read(&later).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(response.receipt.unwrap(), receipt);
+        assert_eq!(
+            response.operation.status,
+            OperationStatus::SubmissionUnknown
+        );
+        // The added field changes nothing that the client verifies. Each known field that does
+        // not verify is refused with the field of the later server beside it.
+        let refused = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut changed = later.clone();
+            change(&mut changed);
+            read(&changed)
+                .err()
+                .map(|error| (error.code, error.message))
+        };
+        let differs = Some((
+            5,
+            "Stellar receipt differs from its retained signed operation".to_owned(),
+        ));
+        let invalid = Some((
+            5,
+            "Invalid Stellar response; recover the original request ID".to_owned(),
+        ));
+        // Identity: the receipt of another transaction.
+        let mut other = receipt.transaction_hash;
+        other[0] ^= 1;
+        assert!(refused(&|r| r["receipt"]["transactionHash"] = json!(other)).is_some());
+        // Ledger: a receipt names the ledger that holds the transaction.
+        assert!(refused(&|r| r["receipt"]["ledger"] = json!(0)).is_some());
+        // Envelope and result: the bytes that the status is read from.
+        assert!(refused(&|r| r["receipt"]["envelopeXdr"] = json!("AAAA")).is_some());
+        assert!(refused(&|r| r["receipt"]["resultXdr"] = json!("AAAA")).is_some());
+        // Status: a receipt that contradicts the status of its own result, and one that
+        // contradicts the operation.
+        assert!(refused(&|r| r["receipt"]["status"] = json!(OperationStatus::Confirmed)).is_some());
+        assert_eq!(
+            refused(&|r| r["operation"]["status"] = json!(OperationStatus::Confirmed)),
+            differs
+        );
+        // A known field of the wrong form, a missing one and an unknown status are no reply.
+        assert_eq!(refused(&|r| r["receipt"]["ledger"] = json!("777")), invalid);
+        assert_eq!(
+            refused(&|r| drop(r["receipt"].as_object_mut().unwrap().remove("resultXdr"))),
+            invalid
+        );
+        assert_eq!(
+            refused(&|r| r["receipt"]["status"] = json!("later-status")),
+            invalid
+        );
+        // The packets that the agent signs and that bind the receipt stay strict.
+        assert_eq!(refused(&|r| r["prepared"]["later"] = json!(1)), invalid);
+        assert_eq!(
+            refused(&|r| r["signedOperation"]["later"] = json!(1)),
+            invalid
+        );
     }
     #[test]
     #[cfg_attr(not(feature = "e2e"), ignore = "end-to-end: run with --features e2e")]
