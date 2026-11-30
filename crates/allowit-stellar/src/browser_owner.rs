@@ -326,8 +326,8 @@ fn field_word(name: &str) -> &str {
         "agent" => "agent key",
         "asset" => "asset",
         "owner" => "owner",
-        "params" => "values",
-        "rules" => "rules",
+        "params" => "set of values",
+        "rules" => "list of rules",
         "source_hash" => "policy source",
         "wasm_hash" => "wallet code",
         other => other,
@@ -884,7 +884,7 @@ fn call_difference(
     };
     match named {
         Some(name) => format!(
-            "The step {} with another {name} than the one that you reviewed. You asked to {words}.",
+            "The step {}, but its {name} is not the one that you reviewed. You asked to {words}.",
             describe(tx)
         ),
         None => other_action(tx, words),
@@ -1422,11 +1422,11 @@ mod tests {
             // A creation: another agent, another amount, other values, other code.
             (
                 recreate("another agent", |c| c.agent = other(), 15_000_000),
-                "another agent key",
+                "its agent key is not",
             ),
             (
                 recreate("another amount", |_| {}, 15_000_001),
-                "another funding",
+                "its funding is not",
             ),
             (
                 recreate(
@@ -1434,7 +1434,7 @@ mod tests {
                     |c| c.params = serde_json::from_value(params(90_000_000)).unwrap(),
                     15_000_000,
                 ),
-                "another values",
+                "its set of values is not",
             ),
             (
                 {
@@ -1451,7 +1451,7 @@ mod tests {
                     create.executable = x::ContractExecutable::Wasm(x::Hash([3; 32]));
                     case("create_wallet").changed("other code", |tx| set_call(tx, call, children))
                 },
-                "another wallet code",
+                "its wallet code is not",
             ),
             // A funding: another destination, another amount, another token.
             (
@@ -1477,9 +1477,9 @@ mod tests {
             // A change of values: other values, another agent.
             (
                 updated(|c| c.params = serde_json::from_value(params(90_000_000)).unwrap()),
-                "another values",
+                "its set of values is not",
             ),
-            (updated(|c| c.agent = other()), "another agent key"),
+            (updated(|c| c.agent = other()), "its agent key is not"),
             // A pause that resumes, a resume that pauses, and each on another contract.
             (
                 call(
@@ -1767,7 +1767,7 @@ mod tests {
         // that is not the reviewed one.
         let mut unfunded = contract_case("standard", "create_wallet");
         unfunded.intent.as_object_mut().unwrap().remove("amount");
-        assert!(refusal(&unfunded).contains("another funding"));
+        assert!(refusal(&unfunded).contains("its funding is not"));
         let (code, issuer) = usdc();
         let mut asset = account_case("return", None);
         asset.intent["asset"] = json!({"symbol": code, "issuer": issuer});

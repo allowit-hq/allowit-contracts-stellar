@@ -2430,7 +2430,7 @@
           }
         }
       },
-      "refusal": "another agent key",
+      "refusal": "its agent key is not",
       "step": {
         "action": "create_wallet",
         "expiresAt": 1800000300,
@@ -2485,7 +2485,7 @@
           }
         }
       },
-      "refusal": "another funding",
+      "refusal": "its funding is not",
       "step": {
         "action": "create_wallet",
         "expiresAt": 1800000300,
@@ -2540,7 +2540,7 @@
           }
         }
       },
-      "refusal": "another values",
+      "refusal": "its set of values is not",
       "step": {
         "action": "create_wallet",
         "expiresAt": 1800000300,
@@ -2595,7 +2595,7 @@
           }
         }
       },
-      "refusal": "another wallet code",
+      "refusal": "its wallet code is not",
       "step": {
         "action": "create_wallet",
         "expiresAt": 1800000300,
@@ -2818,7 +2818,7 @@
           }
         }
       },
-      "refusal": "another values",
+      "refusal": "its set of values is not",
       "step": {
         "action": "update_params",
         "expiresAt": 1800000300,
@@ -2873,7 +2873,7 @@
           }
         }
       },
-      "refusal": "another agent key",
+      "refusal": "its agent key is not",
       "step": {
         "action": "update_params",
         "expiresAt": 1800000300,
@@ -3589,7 +3589,7 @@
           }
         }
       },
-      "refusal": "another agent key",
+      "refusal": "its agent key is not",
       "step": {
         "action": "create_wallet",
         "expiresAt": 1800000300,
@@ -3644,7 +3644,7 @@
           }
         }
       },
-      "refusal": "another funding",
+      "refusal": "its funding is not",
       "step": {
         "action": "create_wallet",
         "expiresAt": 1800000300,
@@ -3699,7 +3699,7 @@
           }
         }
       },
-      "refusal": "another values",
+      "refusal": "its set of values is not",
       "step": {
         "action": "create_wallet",
         "expiresAt": 1800000300,
@@ -3754,7 +3754,7 @@
           }
         }
       },
-      "refusal": "another wallet code",
+      "refusal": "its wallet code is not",
       "step": {
         "action": "create_wallet",
         "expiresAt": 1800000300,
@@ -3977,7 +3977,7 @@
           }
         }
       },
-      "refusal": "another values",
+      "refusal": "its set of values is not",
       "step": {
         "action": "update_params",
         "expiresAt": 1800000300,
@@ -4032,7 +4032,7 @@
           }
         }
       },
-      "refusal": "another agent key",
+      "refusal": "its agent key is not",
       "step": {
         "action": "update_params",
         "expiresAt": 1800000300,
@@ -4749,7 +4749,7 @@
           }
         }
       },
-      "refusal": "another agent key",
+      "refusal": "its agent key is not",
       "step": {
         "action": "create_wallet",
         "expiresAt": 1800000300,
@@ -4805,7 +4805,7 @@
           }
         }
       },
-      "refusal": "another funding",
+      "refusal": "its funding is not",
       "step": {
         "action": "create_wallet",
         "expiresAt": 1800000300,
@@ -4861,7 +4861,7 @@
           }
         }
       },
-      "refusal": "another values",
+      "refusal": "its set of values is not",
       "step": {
         "action": "create_wallet",
         "expiresAt": 1800000300,
@@ -4917,7 +4917,7 @@
           }
         }
       },
-      "refusal": "another wallet code",
+      "refusal": "its wallet code is not",
       "step": {
         "action": "create_wallet",
         "expiresAt": 1800000300,
@@ -5140,7 +5140,7 @@
           }
         }
       },
-      "refusal": "another values",
+      "refusal": "its set of values is not",
       "step": {
         "action": "update_params",
         "expiresAt": 1800000300,
@@ -5195,7 +5195,7 @@
           }
         }
       },
-      "refusal": "another agent key",
+      "refusal": "its agent key is not",
       "step": {
         "action": "update_params",
         "expiresAt": 1800000300,
