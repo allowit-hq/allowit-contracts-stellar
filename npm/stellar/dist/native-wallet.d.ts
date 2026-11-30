@@ -134,6 +134,18 @@ export interface PreparedNativeSetup {
  */
 export declare function prepareNativeSetup({ network, owner, agent, server, amount, asset, fetch: send }: NativeSetupInput): Promise<PreparedNativeSetup>;
 /**
+ * What differs between the setup that `payload` is and the wallet account that the owner asked for: a text for the
+ * owner, or null when the setup is the owner's request. `payload` is a setup of this network; a caller checks that
+ * first. The owner's account pays the setup, the agent's key becomes the wallet's agent signer, and the wallet holds
+ * `asset` and starts with `amount` of it for the agent's payments.
+ */
+export declare function nativeSetupDifference(setup: NativeSetupFacts, asked: {
+    owner: string;
+    agent?: string | undefined;
+    amount?: string | undefined;
+    asset?: NativeWalletAsset | null | undefined;
+}): string | null;
+/**
  * What signed setup bytes are: their hash, their roles, the asset of their wallet, the amount of that asset that they
  * fund it with, as decimal text, and their own time bound. Null for bytes that are no setup of this network. The
  * signed bytes decide; saved metadata is unsigned.

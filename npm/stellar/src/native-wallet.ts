@@ -328,6 +328,22 @@ export async function prepareNativeSetup({network, owner, agent, server, amount,
 }
 
 /**
+ * What differs between the setup that `payload` is and the wallet account that the owner asked for: a text for the
+ * owner, or null when the setup is the owner's request. `payload` is a setup of this network; a caller checks that
+ * first. The owner's account pays the setup, the agent's key becomes the wallet's agent signer, and the wallet holds
+ * `asset` and starts with `amount` of it for the agent's payments.
+ */
+export function nativeSetupDifference(setup: NativeSetupFacts, asked: {owner: string; agent?: string | undefined; amount?: string | undefined; asset?: NativeWalletAsset | null | undefined}): string | null {
+  const wanted = assetOf(issuedAsset(asked.asset));
+  if (setup.owner !== asked.owner) return `The step sets the wallet account up from the account ${setup.owner}, not from your account ${asked.owner}.`;
+  if (asked.agent !== undefined && setup.agent !== asked.agent) return `The step sets the wallet account up for the agent key ${setup.agent}. You asked for the agent key ${asked.agent}.`;
+  if (setup.asset.symbol !== wanted.symbol || setup.asset.issuer !== wanted.issuer) return `The step sets up a wallet account that holds ${assetLabel(setup.asset)}. You asked for ${assetLabel(wanted)}.`;
+  const amount = asked.amount === undefined ? 0n : stroops(asked.amount);
+  if (amount === null || setup.funding !== amount) return `The step funds the wallet account with ${plainDecimal(setup.funding)} ${setup.asset.symbol}. You asked for ${asked.amount ?? '0'} ${wanted.symbol}.`;
+  return null;
+}
+
+/**
  * What signed setup bytes are: their hash, their roles, the asset of their wallet, the amount of that asset that they
  * fund it with, as decimal text, and their own time bound. Null for bytes that are no setup of this network. The
  * signed bytes decide; saved metadata is unsigned.

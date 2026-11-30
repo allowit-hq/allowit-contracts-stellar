@@ -12,12 +12,12 @@
 | `explorer-link` | `allowit-stellar-explorer-link` | `{network, kind, id, text?}` | none |
 | `amount` | `allowit-stellar-amount` | `{network, asset, units}` | none |
 | `wallet-sign-in` | `allowit-stellar-wallet-sign-in` | `{network, message}` | `allowit-signed-in {address, signature}`, `allowit-error` |
-| `owner-sign` | `allowit-stellar-owner-sign` | `{network, step, summary, owner?, expected?}` | `allowit-signed {signedPayload, hash}`, `allowit-cancel`, `allowit-error` |
+| `owner-sign` | `allowit-stellar-owner-sign` | `{network, step, summary, intent, owner?, expected?}` | `allowit-signed {signedPayload, hash}`, `allowit-cancel`, `allowit-error` |
 | `owner-answer` | `allowit-stellar-owner-answer` | `{network, owner, message}` | `allowit-signed {signature, answer, snapshot}`, `allowit-cancel`, `allowit-error` |
 | `receipt` | `allowit-stellar-receipt` | `{network, receipt}` | none |
 | `binding-review` | `allowit-stellar-binding-review` | `{network, installation}` | `allowit-verified {ok, detail}` |
 
-`owner-sign` signs only a transaction whose hash equals the reviewed `step.hash`, and only before `step.expiresAt`. With `expected`, it also runs the owner verifier Wasm on the step. `wallet-sign-in` signs only a CAIP-122 message whose first line names the current site and whose second line is the wallet account. `owner-answer` signs only an owner review answer message of the element's network, with the account `owner`, and shows the fields of that message: the decision question with its score, or the lookup that failed; `signature` is the SEP-53 message signature as base64. The API of the Varial wallet extension (formerly Freighter; its package is still `@stellar/freighter-api`) loads on the first signing click.
+`owner-sign` signs only a transaction whose hash equals the reviewed `step.hash`, only before `step.expiresAt`, and only when the step is what the owner asked for: `intent` is Core's `OwnerIntent`, which the host fills from the owner's own input on its page and never from the step. A transaction step without an intent is not signed. See [The check against the owner's intent](#the-check-against-the-owners-intent). `expected` binds an `approve_policy` message step to the policy that the page reviewed. `wallet-sign-in` signs only a CAIP-122 message whose first line names the current site and whose second line is the wallet account. `owner-answer` signs only an owner review answer message of the element's network, with the account `owner`, and shows the fields of that message: the decision question with its score, or the lookup that failed; `signature` is the SEP-53 message signature as base64. The API of the Varial wallet extension (formerly Freighter; its package is still `@stellar/freighter-api`) loads on the first signing click.
 
 The plugin also supplies `walletKinds(network)`, `walletKind(document)`, `nativeAsset(network)` and
 `assetDisplay(network, asset)`. `walletKind` reads the route and tier of a policy, draft, profile or installation and
@@ -44,9 +44,34 @@ signed step whose result is unknown and their typed errors. `ownerChain` supplie
   the wallet's own configuration, `step` makes the `approve_policy` step, `walletOwner` reads the account's one signer
   of the owner's weight, and `signedBy` checks an Ed25519 signature over the step's digest.
 
-The `owner-sign` element checks an `update_params` step of a Standard wallet against `data.expected` like an install
-step: the selection holds the complete new params and `update: {deploymentVersion, x402Enabled}`. The verifier
-reconstructs the exact policy packet, so a step with another value, revision, wallet or code is not signed.
+## The check against the owner's intent
+
+Before the wallet opens, `owner-sign` compares every transaction step with `data.intent` (`ownerStepCheck` in
+`src/elements/signing.ts`). A step that differs is not signed: the element shows a text that says what the step does
+and what the owner asked for, and emits `allowit-error` with the code `owner_step_differs`. When the network cannot be
+read, the code is `network_unavailable`, and the owner tries again. No step is signed without the check.
+
+- The setup of a wallet account (`set_up_wallet`) is compared with the setup builder of this package: the owner, the
+  agent's key, the asset and the amount.
+- Every other step goes to the owner verifier (`src/owner-verifier.ts`), the rail's native validator built for the
+  browser (`dist/owner-verifier.wasm`, pinned by its hash). It covers `create_wallet`, `extend`, `fund`,
+  `update_params`, `pause`, `resume` and `return` of a Simple, Standard or Custom wallet, and `fund`, `pause`,
+  `resume`, `return` and `close` of a Native wallet account, on every network of the rail.
+- The page reads what the verifier needs from the public ledger history, never from the service: the owner's account
+  (its next sequence number) and, for a wallet account, that account and its first transaction, the setup that the
+  owner signed. The agent's key and the server's key of a wallet account are those of that setup, so a resume
+  restores no other key.
+- The verifier builds the owner's action from the intent and those reads and requires the exact transaction: the
+  contract, the function and each argument of a contract call, or each operation of a wallet account's step, with
+  the owner's next sequence number, a fee within the rail's ceiling of the action and a time bound of at most five
+  minutes. Wallet code is the rail's own build for Simple and Standard, and the owner's build (`codeHash`) for Custom.
+- The step states only what the service chooses within those bounds: the creation salt, the server's own key, the gas
+  cap (within the rail's ceiling), a deployment version, a lifetime target and the amount of a return. A return goes
+  to the owner's account only, in the wallet's asset or in the XLM that a contract wallet holds for its gas.
+
+`tests/fixtures/owner-steps.json` holds every honest step and steps with a changed destination, amount or action;
+`crates/allowit-stellar/src/browser_owner.rs` writes it (`ALLOWIT_UPDATE_VECTORS=1`). A host can use it for its own
+browser tests.
 
 ### Native wallet
 

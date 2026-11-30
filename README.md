@@ -217,9 +217,11 @@ allowit_wallet_engine.wasm
 allowit_engine_parent.wasm
 ```
 
-The build also writes the SHA-256 of the Common Wasm to
-`crates/allowit-stellar/allowit_common_policy_engine.wasm.sha256`. The browser owner verifier
-embeds this file and admits only that Common Wasm. After a Common change, commit the file. Then
+The build also writes the SHA-256 of the Common Wasm and of the Simple Wasm to
+`crates/allowit-stellar/allowit_common_policy_engine.wasm.sha256` and
+`crates/allowit-stellar/allowit_simple_policy_engine.wasm.sha256`. The browser owner verifier
+embeds these files and admits only that code for a Standard and a Simple wallet. After a change
+of either, commit the files. Then
 rebuild the verifier on arm64 macOS with `sh scripts/build-browser-owner-verifier.sh --update`.
 That command also writes the verifier hash to `verifierHash` in
 `npm/stellar/src/owner-verifier.ts` and `npm/stellar/dist/owner-verifier.js`. CI rejects a stale

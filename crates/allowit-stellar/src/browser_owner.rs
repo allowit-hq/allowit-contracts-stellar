@@ -1423,7 +1423,7 @@ mod tests {
                     "another destination",
                     token(&xlm, &other_wallet, 15_000_000),
                 ),
-                &other_wallet_word(),
+                other_wallet_word(),
             ),
             (
                 call("fund", "another amount", token(&xlm, &c.wallet, 15_000_001)),
@@ -1478,12 +1478,12 @@ mod tests {
                     call.contract_address = addr(&other_wallet);
                     call
                 }),
-                &other_wallet_word(),
+                other_wallet_word(),
             ),
             // A return to another account, and of a token that the wallet does not hold.
             (
                 call("return", "another recipient", recover(&xlm, &other())),
-                &other_word(),
+                other_word(),
             ),
             (
                 call("return", "another token", recover(&other_wallet, &owner())),
@@ -1794,5 +1794,74 @@ mod tests {
         // An input that is no input of the bridge is refused with a text too.
         let (length, text) = bridge(&json!({"step": case.input()["step"]}));
         assert!(length > 0 && text.contains("incomplete"), "{text}");
+    }
+    /// The cases of the browser tests of the package and of a host: every honest step and every
+    /// changed step above, each with the owner's intent in Core's form and the page's reads.
+    /// `ALLOWIT_UPDATE_VECTORS=1` writes the file; without it the committed file must be current.
+    #[test]
+    fn the_fixture_of_the_browser_tests_is_current() {
+        let (code, issuer) = usdc();
+        let issuer: &'static str = Box::leak(issuer.into_boxed_str());
+        let mut cases: Vec<(Case, Option<&'static str>)> =
+            honest().into_iter().map(|case| (case, None)).collect();
+        for kind in ["simple", "standard", "custom"] {
+            cases.extend(
+                changed_contract_cases(kind)
+                    .into_iter()
+                    .map(|(case, word)| (case, Some(word))),
+            );
+        }
+        for asset in [None, Some((code, issuer))] {
+            cases.extend(
+                changed_account_cases(asset)
+                    .into_iter()
+                    .map(|(case, word)| (case, Some(word))),
+            );
+        }
+        let cases: Vec<Value> = cases
+            .into_iter()
+            .map(|(case, word)| {
+                let i = &case.intent;
+                let mut reviewed = json!({"source": i["source"], "params": i["params"]});
+                if !i["asset"].is_null() {
+                    reviewed["asset"] = i["asset"].clone();
+                }
+                let mut intent = json!({"action": i["action"], "owner": i["owner"],
+                    "walletKind": i["walletKind"], "reviewed": reviewed});
+                for key in ["wallet", "agent", "amount", "codeHash"] {
+                    if !i[key].is_null() {
+                        intent[key] = i[key].clone();
+                    }
+                }
+                let s = &case.step;
+                let mut entry = json!({
+                    "name": case.name,
+                    "step": {"action": s["action"], "payload": s["payload"],
+                        "hash": s["transactionHash"], "expiresAt": s["expiresAt"]},
+                    "intent": intent, "chain": case.chain,
+                });
+                if let Some(word) = word {
+                    entry["refusal"] = json!(word);
+                }
+                entry
+            })
+            .collect();
+        let fixture = serde_json::to_string_pretty(&json!({
+            "about": "Owner steps of the browser verifier's tests. crates/allowit-stellar/src/browser_owner.rs writes this file (ALLOWIT_UPDATE_VECTORS=1). The keys are test keys: account n is the key of the seed of 32 bytes n.",
+            "network": NETWORK, "now": NOW,
+            "accounts": {"owner": 11, "agent": 12, "server": 13, "other": 14, "wallet": WALLET_ACCOUNT, "issuer": 20},
+            "cases": cases,
+        }))
+        .unwrap()
+            + "\n";
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../npm/stellar/tests/fixtures/owner-steps.json");
+        if std::env::var_os("ALLOWIT_UPDATE_VECTORS").is_some() {
+            std::fs::write(&path, &fixture).unwrap();
+        }
+        assert!(
+            std::fs::read_to_string(&path).is_ok_and(|current| current == fixture),
+            "npm/stellar/tests/fixtures/owner-steps.json is stale: run this test with ALLOWIT_UPDATE_VECTORS=1"
+        );
     }
 }
