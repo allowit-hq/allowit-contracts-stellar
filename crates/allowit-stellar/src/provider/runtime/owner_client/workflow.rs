@@ -950,11 +950,7 @@ impl OwnerClient {
                 let response: Prepared = self
                     .session
                     .owner_request(Method::Post, path, Some(&body), clock()?, true)
-                    .map_err(|_| {
-                        Error::uncertain(
-                            "Owner preparation is unavailable; retain this workflow ID",
-                        )
-                    })?;
+                    .map_err(prepare_refusal)?;
                 if response.policy_id != selection.policy.id {
                     return Err(Error::config("Owner preparation selected another policy"));
                 }
@@ -1727,7 +1723,7 @@ impl OwnerClient {
                 &signature.signature,
             ))?;
         }
-        let response:Value=self.session.owner_request(Method::Post,"/api/micro/allocation/confirm",Some(&json!({"id":selection.policy.id,"revision":selection.policy.revision,"requestId":id,"sourceApproval":record.signature.iter().collect::<Vec<_>>()})),clock()?,true).map_err(|_|Error::uncertain("Owner activation is uncertain; retain this activation ID and source consent"))?;
+        let response:Value=self.session.owner_request(Method::Post,"/api/micro/allocation/confirm",Some(&json!({"id":selection.policy.id,"revision":selection.policy.revision,"requestId":id,"sourceApproval":record.signature.iter().collect::<Vec<_>>()})),clock()?,true).map_err(activation_refusal)?;
         if response["active"] != true {
             return Err(Error::uncertain(
                 "Activation has not returned a verified active result",
@@ -2393,19 +2389,24 @@ fn verify_original_signature(
     checked(native::signing::verify_digest(owner, hash, signature))
 }
 
-/// The error of a refused or unanswered owner submission. A typed server refusal keeps its code
-/// and text. Only an answer that leaves the outcome unknown is uncertain: no answer, an untyped
-/// server error, or a transaction that the server reports as still pending.
-fn submit_refusal(error: Error) -> Error {
-    const RESUME: &str = "resume this exact workflow ID";
+/// The error of a refused or unanswered owner request that changes state. A typed server answer
+/// keeps its code, status, text and details. An answer that leaves the outcome unknown is
+/// uncertain and names what to keep (`keep`): no answer and an untyped answer have only
+/// `unanswered`; a typed server error and a transaction that the server reports as still pending
+/// have the server's text.
+fn state_refusal(error: Error, unanswered: &str, keep: &str) -> Error {
+    let unknown = error.code == Error::uncertain("").code;
+    let kept = |error: Error| {
+        let mut kept = Error::uncertain(format!("{} ({keep})", error.message));
+        kept.status = error.status;
+        kept.api_code = error.api_code;
+        kept.details = error.details;
+        kept
+    };
     match error.api_code.as_deref() {
-        None => Error::uncertain(format!("Owner submission is uncertain; {RESUME}")),
-        Some("owner_transaction_pending") => {
-            let mut pending = Error::uncertain(format!("{} ({RESUME})", error.message));
-            pending.status = error.status;
-            pending.api_code = error.api_code;
-            pending
-        }
+        None => Error::uncertain(format!("{unanswered}; {keep}")),
+        Some("owner_transaction_pending") => kept(error),
+        Some(_) if unknown => kept(error),
         // The server states that it sent nothing, so a retry of the same workflow is safe.
         Some(allowit_core::vendor::owner_session::NETWORK_UNAVAILABLE) => {
             let mut unsent = error;
@@ -2414,6 +2415,31 @@ fn submit_refusal(error: Error) -> Error {
         }
         Some(_) => error,
     }
+}
+/// The error of a refused or unanswered owner submission ([`state_refusal`]).
+fn submit_refusal(error: Error) -> Error {
+    state_refusal(
+        error,
+        "Owner submission is uncertain",
+        "resume this exact workflow ID",
+    )
+}
+/// The error of a refused or unanswered owner preparation ([`state_refusal`]): the server's own
+/// refusal, such as a 503 `sending_unavailable` and its advice, reaches the owner.
+fn prepare_refusal(error: Error) -> Error {
+    state_refusal(
+        error,
+        "Owner preparation is unavailable",
+        "retain this workflow ID",
+    )
+}
+/// The error of a refused or unanswered activation ([`state_refusal`]).
+fn activation_refusal(error: Error) -> Error {
+    state_refusal(
+        error,
+        "Owner activation is uncertain",
+        "retain this activation ID and source consent",
+    )
 }
 
 #[cfg(test)]
@@ -2452,6 +2478,66 @@ mod submit_refusal_tests {
         ));
         assert_eq!(unsent.code, crate::provider::NETWORK_UNAVAILABLE);
         assert_eq!(unsent.api_code.as_deref(), Some("network_unavailable"));
+    }
+    /// TASK-1333: Core gives a typed server error of a state-changing request as an uncertain
+    /// error with the server's status, code, text and details. Each state-changing owner request
+    /// keeps them and adds what to keep; only an answer without a code has the rail's own text.
+    #[test]
+    fn a_typed_server_error_stays_uncertain_and_keeps_the_servers_code_and_text() {
+        const HELD: &str = "Every sending account of this server is sending an operation. Nothing was prepared. Send the request again in a few seconds.";
+        let held = || {
+            let mut error = Error::refused(503, "sending_unavailable", HELD)
+                .with_details(serde_json::json!({"reason":"held"}));
+            error.code = Error::uncertain("").code;
+            error
+        };
+        for (refusal, unanswered, keep) in [
+            (
+                prepare_refusal as fn(Error) -> Error,
+                "Owner preparation is unavailable",
+                "retain this workflow ID",
+            ),
+            (
+                submit_refusal,
+                "Owner submission is uncertain",
+                "resume this exact workflow ID",
+            ),
+            (
+                activation_refusal,
+                "Owner activation is uncertain",
+                "retain this activation ID and source consent",
+            ),
+        ] {
+            let error = refusal(held());
+            assert_eq!((error.code, error.status), (5, Some(503)), "{keep}");
+            assert_eq!(error.api_code.as_deref(), Some("sending_unavailable"));
+            assert_eq!(
+                error.message,
+                format!("Allowit returned HTTP 503: {HELD} ({keep})")
+            );
+            assert_eq!(error.detail("reason"), Some("held"));
+            // No answer, and an answer without a code.
+            for untyped in [
+                Error::uncertain("transport"),
+                Error::api(502, "bad gateway"),
+            ] {
+                let error = refusal(untyped);
+                assert_eq!((error.code, error.api_code.as_deref()), (5, None));
+                assert_eq!(error.message, format!("{unanswered}; {keep}"));
+            }
+            // A typed refusal is the server's decision and stays as the server sent it.
+            let typed = refusal(Error::refused(409, "revision_changed", "Another revision"));
+            assert_eq!((typed.code, typed.status), (4, Some(409)));
+            assert_eq!(typed.api_code.as_deref(), Some("revision_changed"));
+            assert!(typed.message.ends_with("Another revision"));
+            // `network_unavailable` is the retry code only when the server states that it sent
+            // nothing. As a server error of unknown outcome it stays uncertain.
+            let mut unknown = Error::refused(503, "network_unavailable", "Network unavailable");
+            unknown.code = Error::uncertain("").code;
+            let unknown = refusal(unknown);
+            assert_eq!(unknown.code, 5);
+            assert_eq!(unknown.api_code.as_deref(), Some("network_unavailable"));
+        }
     }
     #[test]
     fn an_outcome_reports_each_verified_receipt_and_stays_a_selection_document() {

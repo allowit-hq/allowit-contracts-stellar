@@ -203,9 +203,13 @@ A submit that stops early would leave its outcome unknown, so no caller bound en
 bound and then polls within `wait`. A status answer that reports a released policy wallet operation starts the lapse
 proof on the caller's RPC; that proof keeps its own 30 s call timeouts and is not cut at the deadline. Long steps report through `allowit_core::client::progress`.
 
-A refused owner submission keeps the server `code` in `Error::api_code`. `owner_transaction_expired` and
-`owner_transaction_settled` are certain (exit 4). `owner_transaction_pending`, no answer and an untyped server error
-are uncertain (exit 5). `network_unavailable` with `details.retry = "same_request_id"` is exit 7.
+A refused owner preparation, submission or activation keeps the server `code` in `Error::api_code`, with the server's
+status, text and `details`. A typed refusal such as `owner_transaction_expired` or `owner_transaction_settled` is
+certain (exit 4). `owner_transaction_pending`, no answer and a server error are uncertain (exit 5): a typed server
+error, such as a 503 `sending_unavailable`, keeps the server's code and text and names the workflow ID to keep, and an
+answer without a code has the rail's own text. `network_unavailable` with `details.retry = "same_request_id"` is exit 7.
+The owner session of Core gives a typed server error its code from the Core revision that keeps it; an earlier Core
+gives it without a code.
 
 ## Paid services (x402)
 
