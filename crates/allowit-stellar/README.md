@@ -378,6 +378,9 @@ own sending account, which the server's operator funds or replaces; and `account
 `provider::failure` gives the client error the code, and `provider::diagnostics` gives it to the server's reply. The
 owner workflow keeps these refusals whole; any other failed account read stays one validation failure.
 
+A Custom policy source that the source gate refuses is `custom_source_rejected`, not `custom_build_failed`: the owner
+drafts the policy again, and another build of the same source cannot pass.
+
 Every error of the policy keeps the code `policy_denied`, which the server counts as a denial. Its message names the
 error and the reader's next step: change the request or the policy for a rule's denial, correct a value for
 `MissingParam` or `InvalidParam`, the operator's price for `Unpriced`, and the owner's review of the policy for any
