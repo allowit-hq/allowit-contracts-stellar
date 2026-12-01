@@ -181,14 +181,9 @@ fn question(network: &str, step: owner::Question<'_>) -> Option<String> {
         None => "the network's reserve and a fee float".into(),
     };
     match step {
-        owner::Question::Setup {
-            amount: Some(amount),
-        } => Some(format!(
+        owner::Question::Setup { amount } => Some(format!(
             "Create this agent's wallet account on {network} from the owner's account, fund it with {}, and set its signers",
-            funding(Some(amount))
-        )),
-        owner::Question::Setup { amount: None } => Some(format!(
-            "Create this agent's wallet account on {network} from the owner's account and set its signers"
+            funding(amount)
         )),
         owner::Question::NativeDeploy { amount } => Some(format!(
             "Create this agent's wallet account on {network} from the owner's account, fund it with {}, set its signers, and bind this exact policy to it",
@@ -931,7 +926,7 @@ mod storage_boundary_tests {
         );
         assert_eq!(
             asked(Question::Setup { amount: None }),
-            "Create this agent's wallet account on net:test from the owner's account and set its signers"
+            "Create this agent's wallet account on net:test from the owner's account, fund it with the network's reserve and a fee float, and set its signers"
         );
         assert_eq!(
             asked(Question::NativeDeploy { amount: Some("20") }),
