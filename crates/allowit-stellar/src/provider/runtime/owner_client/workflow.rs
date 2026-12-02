@@ -2411,8 +2411,11 @@ fn state_refusal(error: Error, unanswered: &str, keep: &str) -> Error {
         None => Error::uncertain(format!("{unanswered}; {keep}")),
         Some("owner_transaction_pending") => kept(error),
         Some(_) if unknown => kept(error),
-        // The server states that it sent nothing, so a retry of the same workflow is safe.
-        Some(allowit_core::vendor::owner_session::NETWORK_UNAVAILABLE) => {
+        // The server states that it sent nothing (`details.retry`), so a retry of the same
+        // workflow is safe. The code without that statement is a refusal like any other.
+        Some(allowit_core::vendor::owner_session::NETWORK_UNAVAILABLE)
+            if error.detail("retry") == Some("same_request_id") =>
+        {
             let mut unsent = error;
             unsent.code = crate::provider::NETWORK_UNAVAILABLE;
             unsent
@@ -2474,14 +2477,26 @@ mod submit_refusal_tests {
             Some("owner_transaction_pending")
         );
         assert!(pending.message.contains("The owner transaction is pending"));
-        // The server sent nothing: the retry code, not the uncertain code.
-        let unsent = submit_refusal(Error::refused(
-            503,
-            "network_unavailable",
-            "Network unavailable",
-        ));
+        // The server states that it sent nothing: the retry code, not the uncertain code.
+        let unavailable = || Error::refused(503, "network_unavailable", "Network unavailable");
+        let unsent = submit_refusal(
+            unavailable().with_details(serde_json::json!({"retry":"same_request_id"})),
+        );
         assert_eq!(unsent.code, crate::provider::NETWORK_UNAVAILABLE);
         assert_eq!(unsent.api_code.as_deref(), Some("network_unavailable"));
+        // The same code without that statement, or with another one, is a refusal like any
+        // other and never the retry code.
+        for other in [
+            unavailable(),
+            unavailable().with_details(serde_json::json!({"retry":"later"})),
+            Error::refused(409, "network_unavailable", "Network unavailable"),
+        ] {
+            let plain = submit_refusal(other);
+            assert_eq!(
+                (plain.code, plain.api_code.as_deref()),
+                (4, Some("network_unavailable"))
+            );
+        }
     }
     /// A resumed approval is prepared again only on the server's own statement that it holds
     /// none. A server error that names the same code leaves the outcome unknown.

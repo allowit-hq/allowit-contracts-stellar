@@ -187,8 +187,8 @@ it signs. Their top-level reply objects accept `walletKind`.
 
 An execute or status reply, its `operation` and its `receipt` accept a field that the client does not know, so a client
 that is installed before a server adds a field still reads a confirmed payment. The client does not read such a field. It
-verifies each field that it uses: the receipt's transaction hash, status, ledger, envelope and result against the packet
-that it signed. `VerifiedReceipt` accepts an unknown field in every reader, also in a retained packet of the server. The
+verifies each field that it uses: the receipt's transaction hash, envelope, result and status against the packet that it
+signed, and that the receipt names a ledger. It does not check the ledger number against another source. `VerifiedReceipt` accepts an unknown field in every reader, also in a retained packet of the server. The
 reply of the limits route is display data and accepts every other field. A public wallet profile accepts a top-level
 `walletKind` only when it is the kind that its `config` binds.
 
@@ -203,11 +203,15 @@ A submit that stops early would leave its outcome unknown, so no caller bound en
 bound and then polls within `wait`. A status answer that reports a released policy wallet operation starts the lapse
 proof on the caller's RPC; that proof keeps its own 30 s call timeouts and is not cut at the deadline. Long steps report through `allowit_core::client::progress`.
 
-A refused owner preparation, submission or activation keeps the server `code` in `Error::api_code`, with the server's
-status, text and `details`. A typed refusal such as `owner_transaction_expired` or `owner_transaction_settled` is
-certain (exit 4). `owner_transaction_pending`, no answer and a server error are uncertain (exit 5): a typed server
-error, such as a 503 `sending_unavailable`, keeps the server's code and text and names the workflow ID to keep, and an
-answer without a code has the rail's own text. `network_unavailable` with `details.retry = "same_request_id"` is exit 7.
+A refused owner request keeps the server `code` in `Error::api_code`, with the server's status, text and `details`. One
+mapping serves the requests that change state and whose outcome can be unknown: the preparation of an owner transaction
+(a contract wallet's deployment, a funding, a contract wallet's value change), each owner submission and the activation. There a typed refusal such as
+`owner_transaction_expired` or `owner_transaction_settled` is certain (exit 4). `owner_transaction_pending`, no answer
+and a server error are uncertain (exit 5): a typed server error, such as a 503 `sending_unavailable`, keeps the server's
+code and text and says what to keep, and an answer without a code has the rail's own text. `network_unavailable` is
+exit 7 only with `details.retry = "same_request_id"`. The error names no workflow ID; the host holds it. The
+preparation of a Native deployment and of a keypair wallet's value change are plain requests: a refusal has the
+server's code and exit 4.
 
 ## Paid services (x402)
 
