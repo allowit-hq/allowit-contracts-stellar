@@ -1,4 +1,18 @@
 import { type Data } from './base.js';
+import { StepRefusal } from '../refusal.js';
+export { StepRefusal };
+type Failure = {
+    code: string;
+    message: string;
+};
+/** The catalogue code of a failure that the element did not refuse itself: before the wallet connects, and after. */
+type Fallback = 'wallet_unavailable' | 'wallet_signing_failed';
+/**
+ * The failure that an element reports. Its code is the code of a refusal that this package made itself, or else
+ * `fallback`, the catalogue code of the step. An error from elsewhere, such as a wallet library's, never names the
+ * code, also when its own `code` has the spelling of a catalogue code.
+ */
+export declare const failure: (error: unknown, fallback: Fallback) => Failure;
 /** The owner step that the server prepared. `payload` is a base64 transaction envelope; `hash` is its transaction hash. */
 export interface OwnerStep {
     action: string;
@@ -15,6 +29,15 @@ export declare function payloadHash(payload: string, network: string): Promise<s
  * signature by `owner` over that hash.
  */
 export declare function signedPayloadValid(signed: string, network: string, hash: string, owner: string): Promise<boolean>;
+/**
+ * Why the wallet's signed envelope is not the reviewed step signed by `owner`, or null when it is. Each answer names
+ * only what the envelope shows: `unreadable` for bytes that are no transaction of `network`, `other_transaction` for
+ * another transaction than the reviewed one, and `no_owner_signature` when no signature is the owner's signature of
+ * the reviewed hash. The envelope never shows who else signed: a signature carries a four-byte hint and no key, so a
+ * signature without the owner's hint proves only that the owner's signature is absent.
+ */
+export type SignedPayloadProblem = 'unreadable' | 'other_transaction' | 'no_owner_signature';
+export declare function signedPayloadProblem(signed: string, network: string, hash: string, owner: string): Promise<SignedPayloadProblem | null>;
 /** CAIP-122 sign-in text: the first line names this site, the second line is the signing account. */
 export declare function signInMessageFor(message: string, address: string, host: string): boolean;
 export declare function walletSignInElement(): {

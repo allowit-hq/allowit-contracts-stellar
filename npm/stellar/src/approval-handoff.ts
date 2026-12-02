@@ -40,8 +40,8 @@ export function matchStellarApproval<P extends ApprovalPolicy>(v:StellarApproval
   ||policy.runtime?.wallet.profile!=='allowit-native-v1'||!b
   ||b.wallet!==v.binding.wallet||b.route!=='native'||b.policyInstance!==v.binding.policyInstance||b.moduleDigest!==v.binding.moduleDigest
   ||b.asset!==v.binding.asset||b.assetSymbol!==v.binding.assetSymbol||(b.assetIssuer??null)!==v.binding.assetIssuer||b.maxFeeStroops!==v.binding.maxFeeStroops
-  ||(b.deploymentId??null)!==v.binding.deploymentId)throw new Error('This link differs from the owner’s stored policy or installed wallet. Nothing was signed.');
- if(v.version===2){const p=object(b?.portable);if(!p||p.language!==v.binding.language||p.tier!==v.binding.tier||!((p.rules??[]) instanceof Array)||canonical(p.rules??[])!==canonical(v.binding.rules)||canonical(p.params)!==canonical(v.binding.params)||p.paramsHash!==v.binding.paramsHash)throw new Error('The portable approval differs from the stored policy. Nothing was signed.');}
+  ||(b.deploymentId??null)!==v.binding.deploymentId)throw new Error('This link differs from the owner’s stored policy or installed wallet. Do not sign its approval; return to the original CLI link.');
+ if(v.version===2){const p=object(b?.portable);if(!p||p.language!==v.binding.language||p.tier!==v.binding.tier||!((p.rules??[]) instanceof Array)||canonical(p.rules??[])!==canonical(v.binding.rules)||canonical(p.params)!==canonical(v.binding.params)||p.paramsHash!==v.binding.paramsHash)throw new Error('The portable approval differs from the stored policy. Do not sign it; return to the original CLI link.');}
  return policy;
 }
 
