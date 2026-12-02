@@ -320,7 +320,7 @@ impl OwnerAdmin<'_> {
         }
         account_key(&header.owner)
             .map_err(|_| "Contract owners require a separate native authorization adapter")?;
-        let owner = rpc::get_account(self.rpc, &header.owner)?;
+        let owner = rpc::get_owner_account(self.rpc, &header.owner)?;
         owner.validate_owner_only()?;
         let state = if reach == Reach::Kept {
             None
@@ -730,7 +730,7 @@ impl OwnerAdmin<'_> {
         let mut authorizers = vec![s.owner.address.clone()];
         if artifact.owner != s.owner.address {
             account_key(&artifact.owner).map_err(|_| "A new owner must be a native G-account")?;
-            rpc::get_account(self.rpc, &artifact.owner)?.validate_owner_only()?;
+            rpc::get_owner_account(self.rpc, &artifact.owner)?.validate_owner_only()?;
             authorizers.push(artifact.owner.clone());
         }
         let arguments = artifact.scval(version)?;
@@ -1333,8 +1333,15 @@ pub struct Deployer<'a> {
     pub max_fee_stroops: u32,
 }
 impl Deployer<'_> {
-    fn account(&self, source: &str) -> Result<AccountState> {
-        Ok(rpc::observe_account(self.rpc, self.network, source)?.account)
+    /// The account of `source` in its role: `missing` is the message of a missing account of
+    /// that role, the owner's or the server's sending account, so the host tells an owner who
+    /// funds an address from an operator who configures the fee-paying account.
+    fn account(&self, source: &str, missing: &'static str) -> Result<AccountState> {
+        Ok(rpc::for_role(
+            rpc::observe_account(self.rpc, self.network, source),
+            missing,
+        )?
+        .account)
     }
     // Date simulation resources and re-read the source. Neither this observation nor the
     // unsigned result replaces the caller's independent check immediately before signing.
@@ -1507,9 +1514,10 @@ impl Deployer<'_> {
     /// read its entry, so there is nothing to upload, and no fee ceiling applies. A simulation
     /// that writes the entry does not prove that the code is absent: the host also rewrites
     /// live code whose stored cost inputs differ, so a caller that pays reads the code again.
+    /// `source` is the server's sending account, which pays the upload.
     pub fn upload_wasm(&self, source: &str, wasm: &[u8]) -> Result<Option<PreparedDeployment>> {
         let wasm_hash = check_wallet_code(wasm)?;
-        let account = self.account(source)?;
+        let account = self.account(source, rpc::SENDING_ACCOUNT_NOT_FOUND)?;
         let host = HostFunction::UploadContractWasm(wasm.to_vec().try_into().map_err(err)?);
         // The ceiling applies to an upload that is needed: it is checked after the footprint.
         let unbounded = Deployer {
@@ -1571,7 +1579,8 @@ impl Deployer<'_> {
         if extend_to == 0 {
             return Err("A renewal extends the code's lifetime".into());
         }
-        let account = self.account(source)?;
+        // The server's sending account pays the renewal.
+        let account = self.account(source, rpc::SENDING_ACCOUNT_NOT_FOUND)?;
         let key = LedgerKey::ContractCode(LedgerKeyContractCode {
             hash: Hash(wasm_hash),
         });
@@ -1667,7 +1676,7 @@ impl Deployer<'_> {
         funding: &[(String, i128)],
     ) -> Result<PreparedDeployment> {
         let wasm_hash = check_wallet_code(wasm)?;
-        let account = self.account(&config.owner)?;
+        let account = self.account(&config.owner, rpc::OWNER_ACCOUNT_NOT_FOUND)?;
         account.validate_owner_only()?;
         let wallet = wallet_address(self.network, &config.owner, &salt)?;
         if [

@@ -288,7 +288,7 @@ fn revalidate_with_rpc_url(
         if p.payment_authorization.is_some() {
             checked(sdk::seller_settled::current_ledger(&rpc, p))?;
         }
-        let current = checked(sdk::rpc::get_account(&rpc, &p.config.wallet))?;
+        let current = checked(sdk::rpc::get_wallet_account(&rpc, &p.config.wallet))?;
         verify_native_members(&current, &p.config)?;
         if current != p.state.source {
             return Err(Error::uncertain(
@@ -420,8 +420,6 @@ pub trait AgentSigner: Send + Sync {
 }
 /// The exit code of a policy denial in the shared CLI exit table.
 const POLICY_DENIED: i32 = 20;
-/// The text that starts the message of an engine reply that left the operation unresolved.
-const UNRESOLVED: &str = "Stellar operation was not resolved";
 /// An engine refusal `{error, code, details}`. See `provider::diagnostics`.
 #[derive(Default, Deserialize)]
 struct Refusal {
@@ -449,16 +447,27 @@ const OPERATION_UNRESOLVED: &str = "operation_unresolved";
 const OPERATION_CHANGED: &str = "operation_changed";
 /// The engine code of a preparation or submission that the engine refused.
 const OPERATION_REFUSED: &str = "operation_refused";
-/// Whether `error` is an engine reply that left the operation open for another read of the same
-/// request ID: a 409 `operation_unresolved` or `operation_changed`, or, from an engine that does
-/// not type its conflicts, a 409 without a stable code. The engine sends it, for example, while
-/// the receipt of a settled transaction is not yet readable, so the status can still resolve.
+/// Whether `error` is an engine reply that asks for another read of the same request ID: a 409
+/// `operation_unresolved` or `operation_changed`, or, from an engine that does not type its
+/// conflicts, a 409 without a stable code. The engine sends it, for example, while the receipt
+/// of a settled transaction is not yet readable, so the status can still resolve. It is the
+/// read-again step of this client's own protocol; what the caller is told about a reply, a
+/// definite refusal or an unresolved operation, is the SDK's decision.
 fn unresolved(error: &Error) -> bool {
     error.status == Some(409)
-        && match error.api_code.as_deref() {
-            Some(code) => matches!(code, OPERATION_UNRESOLVED | OPERATION_CHANGED),
-            None => error.message.contains(UNRESOLVED),
-        }
+        && error
+            .api_code
+            .as_deref()
+            .is_none_or(|code| matches!(code, OPERATION_UNRESOLVED | OPERATION_CHANGED))
+}
+/// Whether `error` is a failure of the server itself: a 5xx reply other than
+/// `network_unavailable`, which has its own class. Such a reply states nothing about the
+/// operation. After the signature was sent, and on a status read, the outcome is then not
+/// established: this client reports it as uncertain and reads nothing again, and the SDK tells
+/// the caller what to do.
+fn server_failed(error: &Error) -> bool {
+    error.status.is_some_and(|status| status >= 500)
+        && error.code != crate::provider::NETWORK_UNAVAILABLE
 }
 /// Whether `error` is the engine's refusal of a preparation or submission: a 409
 /// `operation_refused`.
@@ -502,23 +511,21 @@ struct RefusalDetails {
     error: Option<String>,
     contract_error: Option<u32>,
 }
-/// The client error for a non-2xx engine reply. A 409 `policy_denied` names the denying rule
-/// and error and uses the policy-denial exit code. A 409 `wallet_rejected` is a contract
-/// rejection: the wallet, its asset or a vault refused the operation, and it names the contract
-/// error. A 409 `operation_refused` is the engine's refusal with the engine's message. Every
-/// other reply leaves the operation unresolved: its message keeps the engine's message, and the
-/// error keeps the engine's stable code when the reply has one.
+/// The client error for a non-2xx engine reply: the reply as its sender gave it. The message is
+/// the sender's own text, which says what happened and what the reader does next, and the error
+/// keeps the status, the sender's stable code and the checked details. A 409 `policy_denied`
+/// uses the policy-denial exit code. Only a reply without a text gets words of this client: the
+/// rule and the error of a denial, or the contract error of a rejection, from the details.
+///
+/// This function decides nothing about the operation and writes no guidance about the request
+/// ID. The submit and status steps of this client establish an outcome, and they report one
+/// that they could not establish as uncertain; the SDK's execution then tells the caller what to
+/// do with the request ID.
 fn refusal(status: u16, body: &[u8]) -> Error {
     let refusal = serde_json::from_slice::<Refusal>(body).unwrap_or_default();
-    // The engine got no answer from the rail network. The request ID stays valid for a retry.
-    if matches!(status, 503 | 504) && refusal.code == "network_unavailable" {
-        let mut error = Error::api(
-            status,
-            "network unavailable; retry with the same request ID",
-        );
-        error.code = crate::provider::NETWORK_UNAVAILABLE;
-        return error;
-    }
+    // The engine got no answer from the rail network: the reply keeps its code and its text,
+    // and the error has the network-unavailable class, by which a host names the retry.
+    let unavailable = matches!(status, 503 | 504) && refusal.code == "network_unavailable";
     // Engine names reach the terminal only as plain identifiers.
     let name = |v: &Option<String>| v.clone().filter(|v| identifier(v).is_some());
     let Refusal {
@@ -526,26 +533,29 @@ fn refusal(status: u16, body: &[u8]) -> Error {
         error: reason,
         details: d,
     } = refusal;
-    match code.as_str() {
+    let details = shown_details(&d);
+    let text = plain(&reason);
+    let mut error = match code.as_str() {
         "policy_denied" if status == 409 => {
-            let reason = match (name(&d.rule), name(&d.error), d.contract_error) {
-                (Some(rule), Some(error), _) => format!("`{rule}` ({error})"),
-                (Some(rule), None, _) => format!("`{rule}`"),
-                (None, Some(error), Some(code)) => format!("{error} (contract error {code})"),
-                (None, Some(error), None) => error,
-                (None, None, Some(code)) => format!("contract error {code}"),
-                (None, None, None) => "no rule named".into(),
-            };
-            let mut error = Error::api(
-                status,
-                format!("The policy denied this operation: {reason}"),
-            );
+            let message = text.unwrap_or_else(|| {
+                let reason = match (name(&d.rule), name(&d.error), d.contract_error) {
+                    (Some(rule), Some(error), _) => format!("`{rule}` ({error})"),
+                    (Some(rule), None, _) => format!("`{rule}`"),
+                    (None, Some(error), Some(code)) => format!("{error} (contract error {code})"),
+                    (None, Some(error), None) => error,
+                    (None, None, Some(code)) => format!("contract error {code}"),
+                    (None, None, None) => "no rule named".into(),
+                };
+                format!("The policy denied this operation: {reason}")
+            });
+            let mut error = Error::refused(status, code, message);
             error.code = POLICY_DENIED;
             error
         }
-        "wallet_rejected" if status == 409 => Error::api(
+        "wallet_rejected" if status == 409 => Error::refused(
             status,
-            match (name(&d.error), d.contract_error) {
+            code,
+            text.unwrap_or_else(|| match (name(&d.error), d.contract_error) {
                 (Some(error), Some(code)) => format!(
                     "The operation was rejected in simulation: {error} (contract error {code})"
                 ),
@@ -553,29 +563,45 @@ fn refusal(status: u16, body: &[u8]) -> Error {
                     format!("The operation was rejected in simulation: contract error {code}")
                 }
                 (_, None) => "The operation was rejected in simulation".into(),
-            },
+            }),
         ),
         OPERATION_REFUSED if status == 409 => Error::refused(
             status,
             code,
-            match plain(&reason) {
+            match text {
                 Some(reason) => format!("The server refused this operation: {reason}"),
                 None => "The server refused this operation".into(),
             },
         ),
         _ => {
-            let message = match plain(&reason) {
-                Some(reason) => {
-                    format!("{UNRESOLVED}: {reason}; retain the original request ID")
-                }
-                None => format!("{UNRESOLVED}; retain the original request ID"),
-            };
+            let message = text.unwrap_or_else(|| "The server gave no reason".into());
             match name(&Some(code)) {
                 Some(code) => Error::refused(status, code, message),
                 None => Error::api(status, message),
             }
         }
+    };
+    if let Some(details) = details {
+        error = error.with_details(details);
     }
+    if unavailable {
+        error.code = crate::provider::NETWORK_UNAVAILABLE;
+    }
+    error
+}
+/// The details of a refusal that a host may show: the rule and the error as plain identifiers,
+/// and the contract error number. Anything else in the reply's details stays out.
+fn shown_details(details: &RefusalDetails) -> Option<serde_json::Value> {
+    let mut shown = serde_json::Map::new();
+    for (key, value) in [("rule", &details.rule), ("error", &details.error)] {
+        if let Some(value) = value.as_deref().filter(|value| identifier(value).is_some()) {
+            shown.insert(key.into(), value.into());
+        }
+    }
+    if let Some(code) = details.contract_error {
+        shown.insert("contractError".into(), code.into());
+    }
+    (!shown.is_empty()).then(|| shown.into())
 }
 /// The client error for a non-2xx reply of the limits route. The read changed nothing and names
 /// no operation, so the message is the engine's own, and the error keeps the engine's stable
@@ -1175,6 +1201,9 @@ pub fn exec_paid(
                 Ok(outcome)
             };
         }
+        // The server failed after it received the signature. Its reply states nothing about
+        // the operation, so the outcome is reported as not established.
+        Err(error) if server_failed(&error) => return Err(uncertain(error)),
         Err(error) => return Err(error),
     };
     c.validate(&response, &id, Some(&record), false)?;
@@ -1288,6 +1317,8 @@ fn poll_reads(
                 open = Some(error);
                 continue;
             }
+            // A failed read establishes nothing about the operation.
+            Err(error) if server_failed(&error) => return Err(uncertain(error)),
             Err(error) => return Err(error),
         };
         open = None;
@@ -1956,7 +1987,7 @@ impl Bundle {
             .ok_or_else(||Error::config("Native import requires the exact administrator source approval. Export this active policy from the owner workspace."))?;
         let message = self.source_approval_message(proof.revision)?;
         let digest = sdk::signing::signed_message_digest(&message);
-        let live = checked(sdk::rpc::get_account(rpc, &c.wallet))?;
+        let live = checked(sdk::rpc::get_wallet_account(rpc, &c.wallet))?;
         verify_native_members(&live, c)?;
         checked(live.validate_authority_signatures(&digest, &proof.signatures))
     }
@@ -2660,13 +2691,26 @@ mod native_revalidation_tests {
             ),
             (
                 "409 Conflict",
-                json!({"code":"policy_denied","details":{"contractError":18,"error":"PolicyDenied","rule":null},"error":"denied"}),
+                json!({"code":"policy_denied","details":{"contractError":18,"error":"PolicyDenied","rule":null},"error":"The policy wallet denied this operation in simulation: PolicyDenied (contract error 18)."}),
+                20,
+                "Allowit returned HTTP 409: The policy wallet denied this operation in simulation: PolicyDenied (contract error 18)",
+            ),
+            // A denial without a text: the checked details name the error.
+            (
+                "409 Conflict",
+                json!({"code":"policy_denied","details":{"contractError":18,"error":"PolicyDenied","rule":null}}),
                 20,
                 "Allowit returned HTTP 409: The policy denied this operation: PolicyDenied (contract error 18)",
             ),
             (
                 "409 Conflict",
                 json!({"code":"wallet_rejected","details":{"contract":null,"contractError":18},"error":"The operation failed in simulation: an unidentified contract raised contract error 18."}),
+                4,
+                "Allowit returned HTTP 409: The operation failed in simulation: an unidentified contract raised contract error 18",
+            ),
+            (
+                "409 Conflict",
+                json!({"code":"wallet_rejected","details":{"contract":null,"contractError":18}}),
                 4,
                 "Allowit returned HTTP 409: The operation was rejected in simulation: contract error 18",
             ),
@@ -2680,25 +2724,25 @@ mod native_revalidation_tests {
                 "409 Conflict",
                 json!({"error":"Reconcile the original Stellar operation before preparing another."}),
                 4,
-                "Allowit returned HTTP 409: Stellar operation was not resolved: Reconcile the original Stellar operation before preparing another; retain the original request ID",
+                "Allowit returned HTTP 409: Reconcile the original Stellar operation before preparing another",
             ),
             (
                 "503 Service Unavailable",
                 json!({"code":"network_unavailable","error":"The rail network is unavailable."}),
                 7,
-                "Allowit returned HTTP 503: network unavailable; retry with the same request ID",
+                "Allowit returned HTTP 503: The rail network is unavailable",
             ),
             (
                 "504 Gateway Timeout",
                 json!({"code":"network_unavailable","error":"The rail network is unavailable."}),
                 7,
-                "Allowit returned HTTP 504: network unavailable; retry with the same request ID",
+                "Allowit returned HTTP 504: The rail network is unavailable",
             ),
             (
                 "503 Service Unavailable",
                 json!({"code":"policy_denied","details":{"rule":"payment_limit","error":"PaymentLimitExceeded"}}),
                 4,
-                "Allowit returned HTTP 503: Stellar operation was not resolved; retain the original request ID",
+                "Allowit returned HTTP 503: The server gave no reason",
             ),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2797,7 +2841,8 @@ mod native_revalidation_tests {
     }
     #[test]
     fn an_unresolved_status_is_uncertain_with_the_engine_message_when_the_wait_ends() {
-        let text = "Allowit returned HTTP 409: Stellar operation was not resolved: The original terminal receipt is temporarily unavailable. Retain its transaction identity; retain the original request ID";
+        // The message is the engine's own. The SDK tells the caller what to do with the request ID.
+        let text = "Allowit returned HTTP 409: The original terminal receipt is temporarily unavailable. Retain its transaction identity";
         // Without a wait, one read decides.
         let (outcome, reads, saves) = scripted_poll(Duration::ZERO, vec![unresolved_reply()]);
         let error = outcome.unwrap_err();
@@ -2875,7 +2920,7 @@ mod native_revalidation_tests {
                     json!({"code":"policy_denied","details":{"rule":"payment_limit"}}),
                 ),
                 20,
-                None,
+                Some("policy_denied"),
             ),
             // A stable code that this client does not interpret stays a refusal with that code.
             (
@@ -2886,7 +2931,14 @@ mod native_revalidation_tests {
                 4,
                 Some("operation_expired"),
             ),
-            (refused(500, json!({"error":"Internal error."})), 4, None),
+            // Sol round on a784ad7: a failure of the server itself states nothing about the
+            // operation, so a status read that ends in one leaves the outcome uncertain.
+            (refused(500, json!({"error":"Internal error."})), 5, None),
+            (
+                refused(503, json!({"code":"sending_unavailable","error":"Held."})),
+                5,
+                Some("sending_unavailable"),
+            ),
             (uncertain, 5, None),
         ] {
             let (outcome, reads, saves) = scripted_poll(Duration::from_secs(30), vec![script]);
@@ -2906,7 +2958,7 @@ mod native_revalidation_tests {
             |body: serde_json::Value| refusal(409, &serde_json::to_vec(&body).unwrap()).message;
         assert_eq!(
             message(json!({"error":"The receipt\u{1b}[2J is\nunavailable.\u{202e}"})),
-            "Allowit returned HTTP 409: Stellar operation was not resolved: The receipt[2J isunavailable; retain the original request ID"
+            "Allowit returned HTTP 409: The receipt[2J isunavailable"
         );
         let long = message(json!({"error":"x".repeat(5000)}));
         assert!(long.len() < 300, "{}", long.len());
@@ -2915,7 +2967,7 @@ mod native_revalidation_tests {
             let error = refusal(409, body);
             assert_eq!(
                 error.message,
-                "Allowit returned HTTP 409: Stellar operation was not resolved; retain the original request ID"
+                "Allowit returned HTTP 409: The server gave no reason"
             );
             assert!(unresolved(&error));
         }
@@ -2930,6 +2982,106 @@ mod native_revalidation_tests {
         )));
         assert!(!unresolved(&refusal(409, br#"{"code":"policy_denied"}"#)));
         assert!(!unresolved(&refusal(409, br#"{"code":"wallet_rejected"}"#)));
+    }
+    /// TASK-1250: a reply is its sender's refusal, with the sender's code, text and checked
+    /// details. This client adds no word about the request ID: a 409 `service_not_configured`
+    /// of a preparation, before any signature, said "not resolved; retain the original request
+    /// ID" on the strength of its status and code alone.
+    #[test]
+    fn a_reply_keeps_its_senders_code_text_and_details_and_names_no_unresolved_operation() {
+        let reply = |body: serde_json::Value| refusal(409, &serde_json::to_vec(&body).unwrap());
+        let sending = crate::rpc::SENDING_ACCOUNT_NOT_FOUND;
+        let prepared = reply(json!({"code": "service_not_configured", "error": sending}));
+        assert_eq!(prepared.api_code.as_deref(), Some("service_not_configured"));
+        assert_eq!(
+            prepared.message,
+            format!(
+                "Allowit returned HTTP 409: {}",
+                sending.trim_end_matches('.')
+            )
+        );
+        assert!(!prepared.message.contains("not resolved"));
+        assert!(!prepared.message.contains("request ID"));
+        // A typed reply is no read-again reply of this client's protocol.
+        assert!(!unresolved(&prepared) && !engine_refused(&prepared));
+        // Each message of a missing account reaches the terminal whole.
+        for message in [
+            crate::rpc::OWNER_ACCOUNT_NOT_FOUND,
+            crate::rpc::WALLET_ACCOUNT_NOT_FOUND,
+            sending,
+        ] {
+            assert_eq!(
+                plain(message).as_deref(),
+                Some(message.trim_end_matches('.'))
+            );
+        }
+        // A denial keeps the rail's corrective text and its code; without a text, the checked
+        // details name the rule.
+        let rail = crate::provider::diagnostics::rule_denial(
+            allowit_core::AllowitError::MissingParam as u32,
+        );
+        let denied =
+            reply(json!({"code": rail.code, "error": rail.message, "details": rail.details}));
+        assert_eq!(
+            (denied.code, denied.api_code.as_deref()),
+            (POLICY_DENIED, Some("policy_denied"))
+        );
+        assert!(
+            denied.message.ends_with(
+                "The policy denied this operation: MissingParam. A value is missing or has the wrong form: correct the request, or ask the owner to correct the policy's values"
+            ),
+            "{}",
+            denied.message
+        );
+        assert_eq!(denied.details, Some(json!({"error": "MissingParam"})));
+        let bare = reply(
+            json!({"code": "policy_denied", "details": {"rule": "payment_limit", "error": "PaymentLimitExceeded", "secret": "x"}}),
+        );
+        assert_eq!(
+            bare.message,
+            "Allowit returned HTTP 409: The policy denied this operation: `payment_limit` (PaymentLimitExceeded)"
+        );
+        assert_eq!(
+            bare.details,
+            Some(json!({"rule": "payment_limit", "error": "PaymentLimitExceeded"}))
+        );
+        // A rejection keeps the rail's text, which names the contract that refused.
+        let rejected = reply(
+            json!({"code": "wallet_rejected", "details": {"contractError": 10, "contract": null},
+            "error": "The operation failed in simulation: an unidentified contract raised contract error 10."}),
+        );
+        assert_eq!(rejected.api_code.as_deref(), Some("wallet_rejected"));
+        assert_eq!(
+            rejected.message,
+            "Allowit returned HTTP 409: The operation failed in simulation: an unidentified contract raised contract error 10"
+        );
+        assert_eq!(rejected.details, Some(json!({"contractError": 10})));
+        // EVAL-001 on f1b6ac1: a network_unavailable reply keeps its sender's code and text. Its
+        // class names the retry to a host; this client writes no instruction of its own.
+        let unavailable = refusal(
+            503,
+            br#"{"code":"network_unavailable","error":"The rail network is unavailable."}"#,
+        );
+        assert_eq!(
+            (unavailable.code, unavailable.api_code.as_deref()),
+            (
+                crate::provider::NETWORK_UNAVAILABLE,
+                Some("network_unavailable")
+            )
+        );
+        assert_eq!(
+            unavailable.message,
+            "Allowit returned HTTP 503: The rail network is unavailable"
+        );
+        assert!(!unavailable.message.contains("request ID"));
+        // A failure of the server itself is neither that nor a refusal.
+        assert!(!server_failed(&unavailable));
+        assert!(server_failed(&refusal(500, b"{}")) && !server_failed(&refusal(409, b"{}")));
+        // A hostile rule name is no identifier and stays out of the details.
+        let hostile = reply(
+            json!({"code": "policy_denied", "details": {"rule": "payment_limit\u{1b}[2J", "contractError": 18}}),
+        );
+        assert_eq!(hostile.details, Some(json!({"contractError": 18})));
     }
     #[test]
     fn typed_conflicts_are_read_again_and_a_typed_refusal_keeps_the_engine_message() {
@@ -2966,7 +3118,7 @@ mod native_revalidation_tests {
             );
             assert_eq!(
                 error.message,
-                "Allowit returned HTTP 409: Stellar operation was not resolved: The server could not resolve this operation now. Retry with the same request ID; retain the original request ID"
+                "Allowit returned HTTP 409: The server could not resolve this operation now. Retry with the same request ID"
             );
             assert_eq!((reads, saves), (1, 0));
         }

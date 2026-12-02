@@ -81,7 +81,8 @@ fn checked_shape(
 }
 /// Convert a native failure to a client error. A Stellar RPC call that got no answer keeps the
 /// network-unavailable code, and an answer with an unknown outcome stays uncertain, so callers
-/// retry both with the same request ID.
+/// retry both with the same request ID. A missing account is a refusal with the typed code and
+/// the message of its role ([`native::rpc::missing_account_code`]).
 pub(crate) fn failure(message: impl Into<String>) -> Error {
     let message = message.into();
     if message.contains(native::rpc::NETWORK_UNAVAILABLE) {
@@ -95,6 +96,10 @@ pub(crate) fn failure(message: impl Into<String>) -> Error {
         // kind stay those of a plain refusal.
         let mut error = Error::config(message);
         error.api_code = Some(allowit_core::vendor::runtime::STALE_OWNER_OBSERVATION.to_owned());
+        error
+    } else if let Some(code) = native::rpc::missing_account_code(&message) {
+        let mut error = Error::config(message);
+        error.api_code = Some(code.to_owned());
         error
     } else {
         Error::config(message)
@@ -110,6 +115,37 @@ fn a_stale_owner_observation_carries_its_code() {
     );
     assert!(error.config);
     assert_eq!(failure("another refusal").api_code, None);
+}
+#[cfg(test)]
+#[test]
+fn a_missing_account_carries_the_code_and_the_next_step_of_its_role() {
+    use native::rpc;
+    for (message, code, step) in [
+        (
+            rpc::OWNER_ACCOUNT_NOT_FOUND,
+            "owner_account_unfunded",
+            "Send XLM to that address",
+        ),
+        (
+            rpc::WALLET_ACCOUNT_NOT_FOUND,
+            "wallet_closed",
+            "set up a new wallet for this policy",
+        ),
+        (
+            rpc::SENDING_ACCOUNT_NOT_FOUND,
+            "service_not_configured",
+            "The operator of the server funds that account",
+        ),
+        (rpc::ACCOUNT_NOT_FOUND, "account_not_found", ""),
+    ] {
+        let error = failure(message);
+        assert_eq!(error.api_code.as_deref(), Some(code));
+        // A refusal, not an unknown outcome: nothing is retried with the same request ID.
+        assert!(error.config && error.code != Error::uncertain("").code);
+        assert_eq!(error.message, message);
+        assert!(error.message.contains(step), "{message}");
+        assert!(allowit_core::errors::entry(code).is_some(), "{code}");
+    }
 }
 
 pub static KEYS: Keys = Keys;

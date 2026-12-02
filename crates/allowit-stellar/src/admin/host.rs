@@ -143,7 +143,7 @@ impl Deployer<'_> {
         if self.max_fee_stroops > config.max_fee_stroops {
             return Err("Funding fee ceiling exceeds the installed ceiling".into());
         }
-        let source = self.account(&config.owner)?;
+        let source = self.account(&config.owner, rpc::OWNER_ACCOUNT_NOT_FOUND)?;
         source.validate_owner_only()?;
         let host = HostFunction::InvokeContract(InvokeContractArgs {
             contract_address: address(&config.asset)?,
@@ -194,7 +194,7 @@ impl Deployer<'_> {
         if lifetime.extend_to()? != extend_to {
             return Err("Renewal target differs from the current network limit".into());
         }
-        let source = self.account(&config.owner)?;
+        let source = self.account(&config.owner, rpc::OWNER_ACCOUNT_NOT_FOUND)?;
         source.validate_owner_only()?;
         let footprint = SorobanTransactionData {
             ext: SorobanTransactionDataExt::V0,
