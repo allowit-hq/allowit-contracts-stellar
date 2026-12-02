@@ -19,6 +19,17 @@
 
 `owner-sign` signs only a transaction whose hash equals the reviewed `step.hash`, and only before `step.expiresAt`. With `expected`, it also runs the owner verifier Wasm on the step. `wallet-sign-in` signs only a CAIP-122 message whose first line names the current site and whose second line is the wallet account. `owner-answer` signs only an owner review answer message of the element's network, with the account `owner`, and shows the fields of that message: the decision question with its score, or the lookup that failed; `signature` is the SEP-53 message signature as base64. The API of the Varial wallet extension (formerly Freighter; its package is still `@stellar/freighter-api`) loads on the first signing click.
 
+The detail of `allowit-error` is `{code, message}`. `code` is a code of Allowit's error catalogue (`errorEntry` of
+`@allowit/core`), and the message says what happened and what the owner does next. An element names a code only for a
+refusal that this package made itself (`StepRefusal` in `refusal.ts`): `sign_in_expired`, `owner_transaction_expired`,
+`review_differs`, `wallet_signed_other_transaction` and `wallet_wrong_account`. Any other failure, such as an error of
+the wallet extension, has the code of its step: `wallet_signing_failed`, and in `wallet-sign-in` `wallet_unavailable`
+for a failure before the wallet connects. `wallet_wrong_account` is named only when the wallet itself names another
+account than the owner: its active account, the account that it connected, or a valid account address that its answer
+names as the signer. A signed envelope carries key hints and no keys, so an envelope without the owner's signature shows that
+this signature is absent and never who else signed. A message names only what its own step did not sign or send: an
+earlier step of the same run can have signed.
+
 The plugin also supplies `walletKinds(network)`, `walletKind(document)`, `nativeAsset(network)` and
 `assetDisplay(network, asset)`. `walletKind` reads the route and tier of a policy, draft, profile or installation and
 returns `native`, `simple`, `standard` or `custom`; the tier `common` is the `standard` kind.
@@ -66,6 +77,13 @@ A Native policy needs the wallet account of its agent: a new classic account, on
    an issuer with clawback can take the asset back. On the ledger the agent and the server together reach the payment
    threshold, so the 0.5 XLM above the reserve pays the network fees of the wallet's operations; only the owner can
    close the account, which returns its XLM. The element says exactly that.
+   Before it builds the setup, the step reads the owner's account and refuses a setup that the account cannot pay
+   for, before any signature. An owner address without an account is `owner_account_unfunded`; the message names the
+   address to fund. An account that cannot send the starting balance and the fee of the setup above its own reserve, or
+   the funding in an issued asset, is `owner_balance_low`; the message gives both amounts and says to add the asset or
+   to lower the funding. So is an owner account that the issuer has not authorized to send the asset. An account
+   record without a field that the check needs, or with a balance list of another form than Horizon's, is a failed
+   read, not a refusal.
 2. Has the host's `sign` sign it as the step `set_up_wallet`. The account's own key is random, lives in `complete` only
    and signs the creation once beside the owner. The `owner-sign` element reads the step from its bytes: it shows the
    wallet account, the agent, the asset with its issuer and the funding, and it refuses any transaction that is not

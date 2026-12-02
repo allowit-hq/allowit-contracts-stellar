@@ -2,6 +2,7 @@ import { canonicalJson, digest } from './consent-codec.js';
 import freighter from '@stellar/freighter-api';
 import { ed25519 } from '@noble/curves/ed25519';
 import { sha256 } from '@noble/hashes/sha256';
+import { refusal } from './refusal.js';
 import { STELLAR_NETWORKS, stellarAccountKey, stellarAssetContractId } from './stellar-asset.js';
 export { STELLAR_NETWORKS, stellarAccountKey, stellarAssetContractId };
 /** SEP-53 signs the prefixed digest. It never signs a transaction or authorizes spending. */
@@ -32,12 +33,22 @@ export async function freighterAvailable() {
     const result = await freighter.isConnected();
     return !result.error && result.isConnected;
 }
+/** True when the wallet's answer names an account: a word that is no account address names none. */
+const named = (address) => {
+    try {
+        return typeof address === 'string' && stellarAccountKey(address).length === 32;
+    }
+    catch {
+        return false;
+    }
+};
 async function currentAddress(expected) {
     const value = await freighter.getAddress();
     failed(value.error);
     stellarAccountKey(value.address);
+    // The wallet names its own active account: another account than the expected one is proven by that answer.
     if (expected !== undefined && value.address !== expected)
-        throw new Error('The Varial account changed. Sign in again.');
+        throw refusal('wallet_wrong_account', 'The active account of Varial is not the account of this step. Select that account in Varial, then try again.');
     return value.address;
 }
 async function checkNetwork(network) {
@@ -48,7 +59,7 @@ async function checkNetwork(network) {
 }
 /** Bind the exact sign-in purpose, account, Origin and nonce. The caller admits timestamp freshness. */
 export function stellarSignInChallengeTimes(challenge, owner, origin) {
-    const invalid = () => new Error('The sign-in challenge is invalid or expired. Nothing was signed.');
+    const invalid = () => refusal('sign_in_expired', 'The sign-in challenge is invalid or expired. Start the sign-in again.');
     let site;
     try {
         site = new URL(origin);
@@ -91,13 +102,16 @@ export async function connectStellarWallet(network, admitTimes, signal) {
         address: access.address,
         network: 'wallet',
         validateChallenge(challenge) { if (admitTimes(stellarSignInChallengeTimes(challenge, access.address, location.origin)) !== true)
-            throw new Error('The sign-in challenge is invalid or expired. Nothing was signed.'); },
+            throw refusal('sign_in_expired', 'The sign-in challenge is invalid or expired. Start the sign-in again.'); },
         async signMessage(message) {
             signal?.throwIfAborted();
             const signed = await freighter.signMessage(message, { address: access.address, networkPassphrase: STELLAR_NETWORKS[network].passphrase });
             failed(signed.error);
-            if (!signed.signedMessage || signed.signerAddress !== access.address)
-                throw new Error('Varial signed with another account. Sign in again.');
+            // The wallet names the account that signed. An answer that names none proves no other signer.
+            if (named(signed.signerAddress) && signed.signerAddress !== access.address)
+                throw refusal('wallet_wrong_account', 'Varial names another account than the one that it connected as the signer of this message. Select that account in Varial, then sign in again.');
+            if (!signed.signedMessage || !named(signed.signerAddress))
+                throw new Error('Varial returned no signature of the connected account. Sign in again.');
             const signature = base64Bytes(signed.signedMessage);
             if (signature.length !== 64 || !ed25519.verify(signature, stellarMessageDigest(message), stellarAccountKey(access.address), { zip215: false }))
                 throw new Error('The Stellar wallet signature could not be verified.');
@@ -123,8 +137,12 @@ export async function signStellarTransaction(transactionXdr, owner, network, ret
     if (retain && bounded)
         await retain(signedXdr);
     failed(result.error);
-    if (result.signerAddress !== owner || !bounded)
-        throw new Error('Varial returned a transaction for another account.');
+    // The wallet names the account that signed: another account than the owner is proven by that answer alone. An
+    // answer that names none proves no other signer.
+    if (named(result.signerAddress) && result.signerAddress !== owner)
+        throw refusal('wallet_wrong_account', 'Varial names another account than the owner account as the signer of this step. Select the owner account in Varial and sign again.');
+    if (!bounded || !named(result.signerAddress))
+        throw new Error('Varial returned no transaction signed by the owner account. Sign the step again.');
     await currentAddress(owner);
     await checkNetwork(network);
     return signedXdr;
@@ -166,7 +184,7 @@ export async function signStellarSourceApproval(approval, policy, session, still
             && hash(canonicalApprovalJson(portable.params)) === portable.paramsHash
             && hash(canonicalApprovalJson({ language: portable.language, tier: portable.tier, rules: portable.rules, sourceHash: portable.sourceHash, paramsHash: portable.paramsHash })) === binding?.moduleDigest;
         if (!exactPayload(payload, keys) || !portableMatches || payload.version !== 1 || !binding || (binding.assetIssuer ?? null) !== payload.assetIssuer || (payload.assetIssuer !== null && typeof payload.assetIssuer !== 'string') || typeof payload.assetSymbol !== 'string' || payload.wallet !== binding.wallet || payload.route !== 'native' || payload.route !== binding.route || payload.moduleDigest !== binding.moduleDigest || payload.policyInstance !== binding.policyInstance || payload.asset !== policy.mint || payload.assetSymbol !== policy.token || payload.maxFeeStroops !== binding.maxFeeStroops || approval.method !== 'sep53' || payload.policyId !== policy.id || payload.revision !== policy.revision || payload.network !== policy.network || payload.sourceHash !== policy.sourceHash || payload.irHash !== policy.irHash || payload.source !== policy.code || approval.message !== `AllowIt Native policy approval v1\n${canonicalApprovalJson(payload)}` || !['stellar:testnet', 'stellar:mainnet', 'stellar:pubnet'].includes(String(payload.network)))
-            throw new Error('The source approval does not match this exact policy. Nothing was signed.');
+            throw refusal('review_differs', 'The source approval does not match this exact policy, so the approval was not signed. Open the policy again.');
         const network = payload.network;
         stellarAccountKey(String(payload.wallet));
         // The signed asset contract must derive from the exact code, issuer and network.
@@ -176,15 +194,17 @@ export async function signStellarSourceApproval(approval, policy, session, still
         }
         catch { /* rejected below */ }
         if (contract !== payload.asset)
-            throw new Error('The source approval does not match this exact policy. Nothing was signed.');
+            throw refusal('review_differs', 'The source approval does not match this exact policy, so the approval was not signed. Open the policy again.');
         await currentAddress(session.address);
         current();
         await checkNetwork(network);
         current();
         const signed = await freighter.signMessage(approval.message, { address: session.address, networkPassphrase: STELLAR_NETWORKS[network].passphrase });
         failed(signed.error);
-        if (signed.signerAddress !== session.address || !signed.signedMessage)
-            throw new Error('Varial signed with another administrator. Nothing was activated.');
+        if (named(signed.signerAddress) && signed.signerAddress !== session.address)
+            throw refusal('wallet_wrong_account', 'Varial names another account than the administrator of this wallet as the signer of this approval. Nothing was activated; select the administrator account in Varial and sign again.');
+        if (!signed.signedMessage || !named(signed.signerAddress))
+            throw new Error('Varial returned no signature of the administrator account. Nothing was activated.');
         const signature = base64Bytes(signed.signedMessage);
         if (signature.length !== 64 || !ed25519.verify(signature, stellarMessageDigest(approval.message), stellarAccountKey(session.address), { zip215: false }))
             throw new Error('The policy approval signature could not be verified.');
