@@ -244,6 +244,17 @@ export function nativeSetupOf(payload, network) {
         return null;
     }
 }
+/** The time bound of a transaction of this network, a Unix time: the ledger applies its bytes until then. Null without one. */
+export function validUntilOf(payload, network) {
+    try {
+        const tx = TransactionBuilder.fromXDR(payload, networkPassphrase(network));
+        const until = 'innerTransaction' in tx ? NaN : Number(tx.timeBounds?.maxTime);
+        return Number.isSafeInteger(until) && until > 0 ? until : null;
+    }
+    catch {
+        return null;
+    }
+}
 /** The problem type of Horizon's answer for a resource that it does not hold. */
 const HORIZON_NOT_FOUND = 'https://stellar.org/horizon-errors/not_found';
 /** Base units of an amount that Horizon reports, or null for another value. */
@@ -391,7 +402,10 @@ export function nativeSetupDifference(setup, asked) {
     const wanted = assetOf(issuedAsset(asked.asset));
     if (setup.owner !== asked.owner)
         return `The step sets the wallet account up from the account ${setup.owner}, not from your account ${asked.owner}.`;
-    if (asked.agent !== undefined && setup.agent !== asked.agent)
+    // The agent's key can pay with the server: a setup is compared only with an agent key that the owner reviewed.
+    if (asked.agent === undefined)
+        return `The step sets the wallet account up for the agent key ${setup.agent}. This page named no agent key that you reviewed.`;
+    if (setup.agent !== asked.agent)
         return `The step sets the wallet account up for the agent key ${setup.agent}. You asked for the agent key ${asked.agent}.`;
     if (setup.asset.symbol !== wanted.symbol || setup.asset.issuer !== wanted.issuer)
         return `The step sets up a wallet account that holds ${assetLabel(setup.asset)}. You asked for ${assetLabel(wanted)}.`;

@@ -380,7 +380,8 @@ fn code_of(intent: &Intent) -> Result<(PolicyTier, [u8; 32])> {
 }
 
 /// The configuration of the reviewed policy on a contract wallet. `server` and `gas_cap` are
-/// the service's own values, read from the step; the rail's ceiling bounds the gas cap.
+/// the service's own values, read from the step. The rail's bounds of an installed gas cap hold
+/// for both steps that set it, the creation and a change of values.
 fn installation(
     network: &str,
     intent: &Intent,
@@ -425,7 +426,9 @@ fn installation(
         source_hash: crate::hash(intent.source.as_bytes()),
         module_digest: wasm_hash,
         max_fee_stroops: u32::try_from(gas_cap)
-            .map_err(|_| "The step sets a gas cap outside the rail's bounds".to_owned())?,
+            .ok()
+            .filter(|fee| (100..=crate::max_fee_ceiling(&WalletRoute::PolicyWallet)).contains(fee))
+            .ok_or_else(|| "The step sets a gas cap outside the rail's bounds".to_owned())?,
     })
 }
 
@@ -759,10 +762,11 @@ fn verify(input: Input) -> Result<()> {
             .sequence
             .checked_add(1)
             .ok_or("The owner's sequence number is out of range")?,
+        // A creation pays the rent of a new wallet. Every other step of a contract wallet stays
+        // within the ceiling of one wallet operation: the service prepares a renewal within the
+        // installed fee budget, which that ceiling bounds.
         max_fee_stroops: match &action {
-            OwnerAction::CreateWallet { .. } | OwnerAction::Extend { .. } => {
-                crate::DEPLOYMENT_MAX_FEE_STROOPS
-            }
+            OwnerAction::CreateWallet { .. } => crate::DEPLOYMENT_MAX_FEE_STROOPS,
             OwnerAction::Wallet { .. } => crate::max_fee_ceiling(&WalletRoute::Native),
             _ => crate::max_fee_ceiling(&WalletRoute::PolicyWallet),
         },
@@ -1699,6 +1703,21 @@ mod tests {
         let mut unknown = case.clone();
         unknown.intent["action"] = json!("approve_policy");
         assert!(refusal(&unknown).contains("prepared the step"));
+        // The gas cap that a change of values installs is the service's value within the rail's
+        // bounds, as at the creation, whose builder makes no other configuration.
+        for fee in [99, crate::POLICY_WALLET_MAX_FEE_STROOPS + 1, u32::MAX] {
+            let mut c = contract_config("standard", 20_000_000);
+            c.max_fee_stroops = fee;
+            let (deployment, _) =
+                crate::admin::PolicyDeployment::for_source(&c, CODE, c.params.clone()).unwrap();
+            let mut update = contract_case("standard", "update_params");
+            update.step = update_step(&c, &deployment, 2, NOW);
+            assert!(
+                refusal(&update).contains("gas cap outside the rail's bounds"),
+                "{fee}: {}",
+                refusal(&update)
+            );
+        }
         // A contract wallet is the wallet that the owner's account creates for the policy's
         // installation. A service that names another contract in its reply and in its step
         // gets no signature, and neither does a request without the installation.
@@ -1784,7 +1803,7 @@ mod tests {
                 case.intent["action"].as_str(),
             ) {
                 (Some("native"), _) => crate::NATIVE_MAX_FEE_STROOPS,
-                (_, Some("create_wallet" | "extend")) => crate::DEPLOYMENT_MAX_FEE_STROOPS,
+                (_, Some("create_wallet")) => crate::DEPLOYMENT_MAX_FEE_STROOPS,
                 _ => crate::POLICY_WALLET_MAX_FEE_STROOPS,
             };
             for (name, changed) in [

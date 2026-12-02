@@ -2,7 +2,7 @@ import {canonicalNetwork, networkPassphrase, strkey} from '../plugin.js';
 import {base, emit, expiry, h, type Data} from './base.js';
 import {link} from './display.js';
 import {StepRefusal, refusal} from '../refusal.js';
-import {APPROVE_POLICY, SET_UP_WALLET, TRUSTLINE_RESERVE, WALLET_FEE_FLOAT, WALLET_RESERVE, approvalMessage, nativeSetupDifference, nativeSetupOf, policyApproval} from '../native-wallet.js';
+import {APPROVE_POLICY, SET_UP_WALLET, TRUSTLINE_RESERVE, WALLET_FEE_FLOAT, WALLET_RESERVE, approvalMessage, nativeSetupDifference, nativeSetupOf, policyApproval, validUntilOf} from '../native-wallet.js';
 
 /** XLM text of stroops, without trailing zeros. */
 /** Base units as a decimal amount with its unit. XLM and every issued asset have seven decimals. */
@@ -93,8 +93,12 @@ export async function ownerStepCheck(network: string, step: OwnerStep, data: Dat
   try {
     if (step.action === SET_UP_WALLET) {
       const setup = nativeSetupOf(step.payload, network);
+      // The bytes are valid until the time that the page states, and for five minutes at most, as every owner step.
+      const bound = (until: number | null) => until !== step.expiresAt ? 'The step is valid until another time than this page states.'
+        : until - Math.floor(Date.now() / 1000) > 300 ? 'The step stays valid for longer than five minutes.' : null;
       const difference = intent.action !== 'create_wallet' || intent.walletKind !== 'native' ? 'The step sets up a wallet account. You asked for another step.'
-        : setup ? nativeSetupDifference(setup, {owner: intent.owner, agent: intent.agent, amount: intent.amount, asset: intent.reviewed.asset}) : 'The step is no setup of a wallet account.';
+        : setup ? nativeSetupDifference(setup, {owner: intent.owner, agent: intent.agent, amount: intent.amount, asset: intent.reviewed.asset}) ?? bound(validUntilOf(step.payload, network))
+          : 'The step is no setup of a wallet account.';
       if (difference !== null) throw new OwnerStepRefused(difference);
       return intent.owner;
     }
@@ -228,6 +232,8 @@ export function ownerSignElement() {
           // The step is compared with what the owner asked for before the wallet opens. The owner's account of that
           // request signs.
           const owner = await ownerStepCheck(id, step, data);
+          // The owner cancelled while the ledger was read: an element that its host removed opens no wallet.
+          if (!this.isConnected) return;
           const {signWalletTransaction} = await import('./wallet.js');
           status.textContent = 'Waiting for the wallet…';
           const signedPayload = await signWalletTransaction(step.payload, owner, id);

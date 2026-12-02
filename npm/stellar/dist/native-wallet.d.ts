@@ -96,6 +96,8 @@ export interface NativeSetupFacts {
     funding: bigint;
 }
 export declare function nativeSetupOf(payload: string, network: string): NativeSetupFacts | null;
+/** The time bound of a transaction of this network, a Unix time: the ledger applies its bytes until then. Null without one. */
+export declare function validUntilOf(payload: string, network: string): number | null;
 /**
  * What an account can send now of XLM, in stroops: its XLM above its own reserve and what it offers for sale. Null
  * when the account record lacks a field that the reserve and the liabilities need: a partial record could refuse an
@@ -152,7 +154,7 @@ export declare function prepareNativeSetup({ network, owner, agent, server, amou
  */
 export declare function nativeSetupDifference(setup: NativeSetupFacts, asked: {
     owner: string;
-    agent?: string | undefined;
+    agent: string | undefined;
     amount?: string | undefined;
     asset?: NativeWalletAsset | null | undefined;
 }): string | null;

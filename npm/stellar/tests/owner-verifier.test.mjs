@@ -174,7 +174,7 @@ test('the setup of a wallet account is compared with the owner\'s request by the
   const setup = (terms = {}) => {
     const tx = nativeSetupTransaction({network, owner, sequence: '41', wallet: key(accounts.wallet).publicKey(), agent, server, funding: 15_000_000n,
       requestId: 'setup-0001', expiresAt: now + 300, ...terms});
-    return {action: 'set_up_wallet', payload: tx.toXDR(), hash: Buffer.from(tx.hash()).toString('hex'), expiresAt: now + 300};
+    return {action: 'set_up_wallet', payload: tx.toXDR(), hash: Buffer.from(tx.hash()).toString('hex'), expiresAt: terms.expiresAt ?? now + 300};
   };
   const intent = {action: 'create_wallet', owner, walletKind: 'native', agent, amount: '1.5', reviewed: {source: 's', params: {}}};
   const check = (step, request = intent) => ownerStepCheck(network, step, {network, step, intent: request});
@@ -188,6 +188,9 @@ test('the setup of a wallet account is compared with the owner\'s request by the
     ['another asset', setup({asset: usdc}), intent, /holds USDC of .+ You asked for XLM/],
     ['another owner', setup({owner: key(accounts.other).publicKey()}), intent, /not from your account/],
     ['no setup', {...setup(), payload: honest.find(e => e.name === 'native pause XLM').step.payload}, intent, /is no setup of a wallet account/],
+    ['a request that names no agent key', setup(), {...intent, agent: undefined}, /named no agent key that you reviewed/],
+    ['a time bound that the page does not state', {...setup(), expiresAt: now + 299}, intent, /valid until another time than this page states/],
+    ['a time bound of more than five minutes', setup({expiresAt: now + 301}), intent, /valid for longer than five minutes/],
     ['a setup under another request', setup(), {...intent, action: 'fund', wallet: key(accounts.wallet).publicKey()}, /You asked for another step/],
     ['a setup for a contract wallet', setup(), {...intent, walletKind: 'standard'}, /You asked for another step/],
   ]) {

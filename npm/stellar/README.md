@@ -63,7 +63,9 @@ and what the owner asked for, and emits `allowit-error` with the code `owner_ste
 read, the code is `network_unavailable`, and the owner tries again. No step is signed without the check.
 
 - The setup of a wallet account (`set_up_wallet`) is compared with the setup builder of this package: the owner, the
-  agent's key, the asset and the amount.
+  agent's key, the asset and the amount. A request that names no agent key is refused, and the bytes are valid until
+  the time that the step states, five minutes at most. A payload under this action that is no setup renders "This
+  owner step is invalid." and no sign button.
 - Every other step goes to the owner verifier (`src/owner-verifier.ts`), the rail's native validator built for the
   browser (`dist/owner-verifier.wasm`, pinned by its hash). It covers `create_wallet`, `extend`, `fund`,
   `update_params`, `pause`, `resume` and `return` of a Simple, Standard or Custom wallet, and `fund`, `pause`,
@@ -80,8 +82,23 @@ read, the code is `network_unavailable`, and the owner tries again. No step is s
   the owner's next sequence number, a fee within the rail's ceiling of the action and a time bound of at most five
   minutes. Wallet code is the rail's own build for Simple and Standard, and the owner's build (`codeHash`) for Custom.
 - The step states only what the service chooses within those bounds: the creation salt, the server's own key, the
-  gas cap (within the rail's ceiling), a deployment version, a lifetime target and the amount of a return. A return
-  goes to the owner's account only, in the wallet's asset or in the XLM that a contract wallet holds for its gas.
+  gas cap (within the rail's bounds of an installed gas cap, at the creation and at a change of values), a deployment
+  version, a lifetime target and the amount of a return. A return goes to the owner's account only, in the wallet's
+  asset or in the XLM that a contract wallet holds for its gas.
+
+What the check does not establish:
+
+- The intent is the host's statement. The check compares the step with it and cannot tell where the host took a
+  value from. A host that takes the policy, the agent's key, the installation or the code hash of a Custom build from
+  a service's reply gives that service the same word in the comparison.
+- The server's key of a contract wallet is the service's own value at the creation and at a change of values, and
+  the amount of a return is the step's: the check does not read the wallet's balance or whether it is paused.
+- The check reads no contract state. A funding step is the exact transfer to the derived address; it does not show
+  that the wallet exists there. Only the owner's account can create a contract at that address.
+- The fee is bounded by the ceiling of the action: 200 XLM for a creation, 1 XLM for every other step of a contract
+  wallet, 0.1 XLM for a step of a wallet account. The entries that a contract call reads, writes or restores are
+  the step's, within the validator's bounds of their kinds and count.
+- A creation needs the rail's deployer of the network.
 
 `tests/fixtures/owner-steps.json` holds every honest step and steps with a changed destination, amount or action;
 `crates/allowit-stellar/src/browser_owner.rs` writes it (`ALLOWIT_UPDATE_VECTORS=1`). The package ships it for a
