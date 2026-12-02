@@ -254,31 +254,50 @@ const reported = (value) => typeof value === 'string' ? stroops(value) : null;
  * owner who can pay, or pass one who cannot, so the caller stops as for a failed read.
  */
 export function spendableXlm(account) {
-    const lines = Array.isArray(account.balances) ? account.balances.filter(object) : [];
-    const native = lines.find(entry => entry.asset_type === 'native');
+    const lines = balanceLines(account);
+    const native = lines?.filter(entry => entry.asset_type === 'native');
     const count = (value) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
-    const balance = reported(native?.balance), selling = reported(native?.selling_liabilities);
+    if (!native || native.length !== 1)
+        return null;
+    const balance = reported(native[0].balance), selling = reported(native[0].selling_liabilities);
     const subentries = count(account.subentry_count), sponsoring = count(account.num_sponsoring), sponsored = count(account.num_sponsored);
     if (balance === null || selling === null || subentries === null || sponsoring === null || sponsored === null)
         return null;
+    // An account cannot have more sponsored entries than it has entries: such a record establishes nothing.
     const entries = 2n + subentries + sponsoring - sponsored;
-    const spendable = balance - selling - (entries > 0n ? entries : 0n) * BASE_RESERVE;
+    if (entries < 0n)
+        return null;
+    const spendable = balance - selling - entries * BASE_RESERVE;
     return spendable > 0n ? spendable : 0n;
 }
 /**
+ * The balance lines of an account record, or null when the list is not one that Horizon gives: each entry is an
+ * object with its asset type, and a line of an issued asset names its code and its issuer.
+ */
+function balanceLines(account) {
+    if (!Array.isArray(account.balances) || !account.balances.every(object))
+        return null;
+    const lines = account.balances;
+    const issued = (entry) => entry.asset_type === 'credit_alphanum4' || entry.asset_type === 'credit_alphanum12';
+    return lines.every(entry => typeof entry.asset_type === 'string' && (!issued(entry) || (typeof entry.asset_code === 'string' && typeof entry.asset_issuer === 'string'))) ? lines : null;
+}
+/**
  * What an account can send now of an issued asset, in base units: its balance less what it offers for sale, and 0
- * without a trustline. Null when the line of the asset lacks its balance or its liabilities.
+ * without a trustline. `frozen` when the issuer has not authorized the account to send the asset: a line that may
+ * only maintain its liabilities sends nothing either. Null when the balance list is malformed, when it holds more
+ * than one line of the asset, or when the line lacks its balance, its liabilities or its authorization.
  */
 function spendableAsset(account, asset) {
-    const lines = Array.isArray(account.balances) ? account.balances.filter(object) : [];
-    const held = lines.filter(entry => entry.asset_type !== 'native' && entry.asset_code === asset.getCode() && entry.asset_issuer === asset.getIssuer());
-    if (!Array.isArray(account.balances) || held.length > 1)
+    const held = balanceLines(account)?.filter(entry => entry.asset_type === asset.getAssetType() && entry.asset_code === asset.getCode() && entry.asset_issuer === asset.getIssuer());
+    if (!held || held.length > 1)
         return null;
     if (!held.length)
         return 0n;
     const balance = reported(held[0].balance), selling = reported(held[0].selling_liabilities);
-    if (balance === null || selling === null)
+    if (balance === null || selling === null || typeof held[0].is_authorized !== 'boolean')
         return null;
+    if (!held[0].is_authorized)
+        return 'frozen';
     return balance > selling ? balance - selling : 0n;
 }
 /** True when a decorated signature is `account`'s signature over `digest`, with the hint that the network matches to that key. */
@@ -338,6 +357,8 @@ export async function prepareNativeSetup({ network, owner, agent, server, amount
         const held = spendableAsset(account, issued);
         if (held === null)
             throw unread();
+        if (held === 'frozen')
+            throw refusal('owner_balance_low', `The issuer of ${issued.getCode()} has not authorized the owner account to send it, so the owner account cannot fund this wallet. Ask the issuer to authorize the account, or set up the wallet with funding 0 and fund it from another account.`);
         if (held < funding)
             throw refusal('owner_balance_low', `The owner account can send ${plainDecimal(held)} ${issued.getCode()}, and this setup funds the wallet with ${plainDecimal(funding)} ${issued.getCode()}. Add ${issued.getCode()} to the owner account or lower the funding, then set up the wallet again.`);
     }
@@ -347,14 +368,14 @@ export async function prepareNativeSetup({ network, owner, agent, server, amount
         complete(ownerSigned) {
             const signed = TransactionBuilder.fromXDR(ownerSigned, passphrase);
             if ('innerTransaction' in signed || !currentEnvelope(ownerSigned) || hex(signed.hash()) !== hash)
-                throw refusal('wallet_signed_other_transaction', 'The wallet returned another transaction than this setup. The setup was not saved or sent; sign the setup again.');
+                throw refusal('wallet_signed_other_transaction', 'The wallet returned another transaction, or another envelope form, than this setup. Sign the setup again.');
             if (signed.signatures.length !== 1)
-                throw refusal('wallet_signing_failed', `The wallet returned the setup with ${signed.signatures.length} signatures, and it takes the owner account's one signature. The setup was not saved or sent; sign the setup again.`);
+                throw refusal('wallet_signing_failed', `The wallet returned the setup with ${signed.signatures.length} signatures, and it takes the owner account's one signature. Sign the setup again.`);
             // The one signature must be the owner's: the transaction hash leaves signatures out, so another key's signature
             // would pass the check above and the network would refuse the setup. The bytes show that the owner's signature
             // is absent; they do not show who signed.
             if (!signs(owner, signed.hash(), signed.signatures[0]))
-                throw refusal('wallet_signing_failed', 'The signature that the wallet returned is not the owner account\'s signature of this setup. The setup was not saved or sent; select the owner account in the wallet and sign again.');
+                throw refusal('wallet_signing_failed', 'The signature that the wallet returned is not the owner account\'s signature of this setup. Select the owner account in the wallet and sign again.');
             signed.sign(setupKey);
             return signed.toXDR();
         },

@@ -57,7 +57,7 @@ function ledger({send = 'ok'} = {}) {
     if (pathname === '/') return json({history_latest_ledger_closed_at: new Date().toISOString()});
     // The owner's account as Horizon reports it: every field of its reserve, and enough XLM and USDC for the setups of these tests.
     if (pathname === `/accounts/${roles.owner}`) return json({account_id: roles.owner, sequence: '41', subentry_count: 1, num_sponsoring: 0, num_sponsored: 0, balances: [
-      {asset_type: 'credit_alphanum4', asset_code: usdc.symbol, asset_issuer: usdc.issuer, balance: '10000.0000000', buying_liabilities: '0.0000000', selling_liabilities: '0.0000000'},
+      {asset_type: 'credit_alphanum4', asset_code: usdc.symbol, asset_issuer: usdc.issuer, balance: '10000.0000000', buying_liabilities: '0.0000000', selling_liabilities: '0.0000000', is_authorized: true, is_authorized_to_maintain_liabilities: true},
       {asset_type: 'native', balance: '10000.0000000', buying_liabilities: '0.0000000', selling_liabilities: '0.0000000'}]});
     if (pathname.startsWith('/accounts/')) {
       const account = pathname.split('/').pop();
@@ -580,7 +580,7 @@ test('a setup signed by another account than the owner is refused before it is s
   const prepared = await prepareNativeSetup({network, ...roles, amount: '5', fetch});
   const tx = TransactionBuilder.fromXDR(prepared.step.payload, Networks.TESTNET);
   tx.sign(stranger);
-  assert.throws(() => prepared.complete(tx.toXDR()), error => error.code === 'wallet_signing_failed' && /is not the owner account's signature of this setup\. The setup was not saved or sent; select the owner account in the wallet and sign again\.$/.test(error.message));
+  assert.throws(() => prepared.complete(tx.toXDR()), error => error.code === 'wallet_signing_failed' && /is not the owner account's signature of this setup\. Select the owner account in the wallet and sign again\.$/.test(error.message));
   assert.equal(chain.posted.length, 0);
   // The owner then signs, and the setup goes through.
   const signedPayload = prepared.complete(await ownerSigns([])(prepared.step));

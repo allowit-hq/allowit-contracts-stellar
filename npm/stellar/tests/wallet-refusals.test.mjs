@@ -54,12 +54,19 @@ test('a signature that the wallet names for another account is wallet_wrong_acco
 });
 
 test('an answer that names no signer proves no other account, and the wallet library\'s own code names nothing', async () => {
+  // Sol round on 245b3f6: a word that is no account address names no account either.
+  for (const signer of ['', 'garbage', 'G' + 'A'.repeat(55)]) {
+    reset();
+    answers.signer = signer;
+    const unnamed = await sign();
+    assert.ok(!(unnamed instanceof StepRefusal), signer);
+    assert.equal(failure(unnamed, 'wallet_signing_failed').code, 'wallet_signing_failed', signer);
+    assert.doesNotMatch(unnamed.message, /another account/, signer);
+  }
+  // The wallet names another account and returns no signature of it: the text says what the wallet names, not who signed.
   reset();
-  answers.signer = '';
-  const unnamed = await sign();
-  assert.ok(!(unnamed instanceof StepRefusal));
-  assert.equal(failure(unnamed, 'wallet_signing_failed').code, 'wallet_signing_failed');
-  assert.doesNotMatch(unnamed.message, /another account/);
+  answers.signer = stranger.publicKey();
+  assert.match((await sign()).message, /^Varial names another account than the owner account as the signer of this step\./);
   // The wallet library's own error carries a code of its own. The host never reads it as a catalogue code.
   reset();
   answers.apiError = {code: -4, message: 'The user rejected this request.'};

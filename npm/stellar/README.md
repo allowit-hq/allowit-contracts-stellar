@@ -23,9 +23,10 @@ The detail of `allowit-error` is `{code, message}`. `code` is a code of Allowit'
 `@allowit/core`), and the message says what happened and what the owner does next. An element names a code only for a
 refusal that this package made itself (`StepRefusal` in `refusal.ts`): `sign_in_expired`, `owner_transaction_expired`,
 `review_differs`, `wallet_signed_other_transaction` and `wallet_wrong_account`. Any other failure, such as an error of
-the wallet extension, has the code of its step: `wallet_unavailable` before the wallet connects and
-`wallet_signing_failed` after. `wallet_wrong_account` is named only when the wallet itself names another account than
-the owner. A signed envelope carries key hints and no keys, so an envelope without the owner's signature shows that
+the wallet extension, has the code of its step: `wallet_signing_failed`, and in `wallet-sign-in` `wallet_unavailable`
+for a failure before the wallet connects. `wallet_wrong_account` is named only when the wallet itself names another
+account than the owner: its active account, the account that it connected, or a valid account address that its answer
+names as the signer. A signed envelope carries key hints and no keys, so an envelope without the owner's signature shows that
 this signature is absent and never who else signed. A message names only what its own step did not sign or send: an
 earlier step of the same run can have signed.
 
@@ -80,7 +81,9 @@ A Native policy needs the wallet account of its agent: a new classic account, on
    for, before any signature. An owner address without an account is `owner_account_unfunded`; the message names the
    address to fund. An account that cannot send the starting balance and the fee of the setup above its own reserve, or
    the funding in an issued asset, is `owner_balance_low`; the message gives both amounts and says to add the asset or
-   to lower the funding. An account record without a field that the check needs is a failed read, not a refusal.
+   to lower the funding. So is an owner account that the issuer has not authorized to send the asset. An account
+   record without a field that the check needs, or with a balance list of another form than Horizon's, is a failed
+   read, not a refusal.
 2. Has the host's `sign` sign it as the step `set_up_wallet`. The account's own key is random, lives in `complete` only
    and signs the creation once beside the owner. The `owner-sign` element reads the step from its bytes: it shows the
    wallet account, the agent, the asset with its issuer and the funding, and it refuses any transaction that is not

@@ -22,7 +22,8 @@ const CLAIM = /nothing was (signed|sent)/i;
 const holding = (balance, extra = {}, lines = []) => async () => new Response(JSON.stringify({
   account_id: roles.owner, sequence: '41', subentry_count: lines.length, num_sponsoring: 0, num_sponsored: 0,
   balances: [...lines, {asset_type: 'native', balance, buying_liabilities: '0.0000000', selling_liabilities: '0.0000000'}], ...extra}));
-const line = (balance, selling = '0.0000000') => ({asset_type: 'credit_alphanum4', asset_code: usdc.symbol, asset_issuer: usdc.issuer, balance, buying_liabilities: '0.0000000', selling_liabilities: selling});
+const line = (balance, selling = '0.0000000') => ({asset_type: 'credit_alphanum4', asset_code: usdc.symbol, asset_issuer: usdc.issuer, balance, buying_liabilities: '0.0000000', selling_liabilities: selling,
+  is_authorized: true, is_authorized_to_maintain_liabilities: true});
 const prepare = input => wallet.prepareNativeSetup({network, ...roles, amount: '5', ...input});
 const refusal = promise => promise.then(() => null, error => error);
 
@@ -95,6 +96,49 @@ test('TASK-1251: a wallet of an issued asset needs the asset and the XLM of its 
   assert.equal(await refusal(wallet.prepareNativeSetup({network, ...roles, owner: issuer, amount: '5', asset: {symbol: 'USDC', issuer}, fetch: issued})), null);
 });
 
+test('TASK-1251: an issued asset that its issuer has not authorized the owner to send is refused before any signature', async () => {
+  // Sol round on 245b3f6: a frozen trustline, also one that may only maintain its liabilities, sends nothing. The
+  // setup would fail on the network after the owner signed it.
+  const asset = {...usdc};
+  for (const flags of [{is_authorized: false, is_authorized_to_maintain_liabilities: false}, {is_authorized: false, is_authorized_to_maintain_liabilities: true}]) {
+    const frozen = await refusal(prepare({asset, fetch: holding('100.0000000', {}, [{...line('5.0000000'), ...flags}])}));
+    assert.equal(frozen?.code, 'owner_balance_low', JSON.stringify(flags));
+    assert.match(frozen.message, /The issuer of USDC has not authorized the owner account to send it/);
+    assert.doesNotMatch(frozen.message, CLAIM);
+  }
+  assert.equal(await refusal(prepare({asset, fetch: holding('100.0000000', {}, [{...line('5.0000000'), is_authorized: true}])})), null);
+  // A setup that funds nothing in the asset does not read the line.
+  assert.equal(await refusal(prepare({asset, amount: '0', fetch: holding('100.0000000', {}, [{...line('5.0000000'), is_authorized: false}])})), null);
+});
+
+test('TASK-1251: a malformed balance list is a failed read, never a balance', async () => {
+  // Sol round on 245b3f6: each case below gave a verdict from a record that establishes nothing.
+  const native = {asset_type: 'native', balance: '100.0000000', buying_liabilities: '0.0000000', selling_liabilities: '0.0000000'};
+  const record = (balances, extra = {}) => async () => new Response(JSON.stringify({account_id: roles.owner, sequence: '41', subentry_count: 1, num_sponsoring: 0, num_sponsored: 0, balances, ...extra}));
+  const {asset_issuer: _issuer, ...noIssuer} = line('5.0000000');
+  const {asset_type: _type, ...noType} = line('5.0000000');
+  const {is_authorized: _authorized, ...noFlag} = line('5.0000000');
+  for (const [name, fetch] of [
+    ['a credit line without its issuer', record([noIssuer, native])],
+    ['a line without its asset type', record([noType, native])],
+    ['a line without its authorization', record([noFlag, native])],
+    ['two lines of the asset', record([line('5.0000000'), line('1.0000000'), native])],
+    ['two native lines', record([line('5.0000000'), native, {...native, balance: '0.0000000'}])],
+    ['an entry that is no object', record([line('5.0000000'), native, 'x'])],
+    ['more sponsored entries than the account has', record([line('5.0000000'), native], {num_sponsored: 4})],
+  ]) {
+    const error = await refusal(prepare({asset: {...usdc}, fetch}));
+    assert.equal(error?.code, undefined, name);
+    assert.match(error.message, /balance of the owner account could not be read/, name);
+  }
+  // The same list of an XLM setup is read as strictly.
+  for (const fetch of [record([native, {...native}]), record([native, 'x']), record([noType, native]), record([native], {num_sponsored: 4})]) {
+    const error = await refusal(prepare({fetch}));
+    assert.equal(error?.code, undefined);
+    assert.match(error.message, /balance of the owner account could not be read/);
+  }
+});
+
 test('TASK-1251: a partial account record stops the setup as a failed read', async () => {
   // A record without a field of the reserve or the liabilities establishes nothing, also when the balance alone
   // would be low or enough.
@@ -104,7 +148,7 @@ test('TASK-1251: a partial account record stops the setup as a failed read', asy
     assert.match(error.message, /balance of the owner account could not be read/, JSON.stringify(extra));
   }
   // The same for the line of an issued asset that lacks its liabilities.
-  const partial = {asset_type: 'credit_alphanum4', asset_code: usdc.symbol, asset_issuer: usdc.issuer, balance: '9.0000000'};
+  const partial = {asset_type: 'credit_alphanum4', asset_code: usdc.symbol, asset_issuer: usdc.issuer, balance: '9.0000000', is_authorized: true};
   const error = await refusal(prepare({asset: {...usdc}, fetch: holding('100.0000000', {}, [partial])}));
   assert.equal(error?.code, undefined);
   assert.match(error.message, /balance of the owner account could not be read/);
