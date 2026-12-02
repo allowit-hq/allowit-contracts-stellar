@@ -186,7 +186,8 @@ again until the wait ends, then returns exit code 5 with the engine's code and m
 the engine's refusal of a preparation or submission, with the engine's message. After a refused submission the client
 reads the status within the wait, because only the status proves that the engine sent nothing. A 5xx reply other than
 `network_unavailable` is a failure of the server itself and states nothing about the operation: after the signature
-was sent the client reads the status in the same way, and a status read that ends in one is exit code 5. A 409 without a code,
+was sent, and on a status read, the client reports the outcome as uncertain (exit code 5) and reads nothing again. A
+503 or 504 `network_unavailable` keeps the sender's code and text with the network-unavailable class (exit code 7). A 409 without a code,
 from an engine that does not type its conflicts, is read as `operation_unresolved`.
 
 Server replies are read strictly where they hold the packets that a key signs or that bind a receipt: `prepared` and

@@ -461,9 +461,10 @@ fn unresolved(error: &Error) -> bool {
             .is_none_or(|code| matches!(code, OPERATION_UNRESOLVED | OPERATION_CHANGED))
 }
 /// Whether `error` is a failure of the server itself: a 5xx reply other than
-/// `network_unavailable`, which names its own retry. Such a reply states nothing about the
+/// `network_unavailable`, which has its own class. Such a reply states nothing about the
 /// operation. After the signature was sent, and on a status read, the outcome is then not
-/// established: this client reports it as uncertain, and the SDK tells the caller what to do.
+/// established: this client reports it as uncertain and reads nothing again, and the SDK tells
+/// the caller what to do.
 fn server_failed(error: &Error) -> bool {
     error.status.is_some_and(|status| status >= 500)
         && error.code != crate::provider::NETWORK_UNAVAILABLE
@@ -522,15 +523,9 @@ struct RefusalDetails {
 /// do with the request ID.
 fn refusal(status: u16, body: &[u8]) -> Error {
     let refusal = serde_json::from_slice::<Refusal>(body).unwrap_or_default();
-    // The engine got no answer from the rail network. The request ID stays valid for a retry.
-    if matches!(status, 503 | 504) && refusal.code == "network_unavailable" {
-        let mut error = Error::api(
-            status,
-            "network unavailable; retry with the same request ID",
-        );
-        error.code = crate::provider::NETWORK_UNAVAILABLE;
-        return error;
-    }
+    // The engine got no answer from the rail network: the reply keeps its code and its text,
+    // and the error has the network-unavailable class, by which a host names the retry.
+    let unavailable = matches!(status, 503 | 504) && refusal.code == "network_unavailable";
     // Engine names reach the terminal only as plain identifiers.
     let name = |v: &Option<String>| v.clone().filter(|v| identifier(v).is_some());
     let Refusal {
@@ -588,6 +583,9 @@ fn refusal(status: u16, body: &[u8]) -> Error {
     };
     if let Some(details) = details {
         error = error.with_details(details);
+    }
+    if unavailable {
+        error.code = crate::provider::NETWORK_UNAVAILABLE;
     }
     error
 }
@@ -1182,9 +1180,8 @@ pub fn exec_paid(
         Ok(response) => response,
         // The engine received the signature and did not resolve the operation in this call, so
         // only the status of the same request ID can tell what happened to it. That also holds
-        // for a refused submission, where the status proves that the engine sent nothing, and
-        // for a failure of the server itself, which states nothing about the operation.
-        Err(error) if unresolved(&error) || engine_refused(&error) || server_failed(&error) => {
+        // for a refused submission: the status proves that the engine sent nothing.
+        Err(error) if unresolved(&error) || engine_refused(&error) => {
             if wait.is_zero() {
                 return Err(uncertain(error));
             }
@@ -1204,6 +1201,9 @@ pub fn exec_paid(
                 Ok(outcome)
             };
         }
+        // The server failed after it received the signature. Its reply states nothing about
+        // the operation, so the outcome is reported as not established.
+        Err(error) if server_failed(&error) => return Err(uncertain(error)),
         Err(error) => return Err(error),
     };
     c.validate(&response, &id, Some(&record), false)?;
@@ -2730,13 +2730,13 @@ mod native_revalidation_tests {
                 "503 Service Unavailable",
                 json!({"code":"network_unavailable","error":"The rail network is unavailable."}),
                 7,
-                "Allowit returned HTTP 503: network unavailable; retry with the same request ID",
+                "Allowit returned HTTP 503: The rail network is unavailable",
             ),
             (
                 "504 Gateway Timeout",
                 json!({"code":"network_unavailable","error":"The rail network is unavailable."}),
                 7,
-                "Allowit returned HTTP 504: network unavailable; retry with the same request ID",
+                "Allowit returned HTTP 504: The rail network is unavailable",
             ),
             (
                 "503 Service Unavailable",
@@ -3056,6 +3056,27 @@ mod native_revalidation_tests {
             "Allowit returned HTTP 409: The operation failed in simulation: an unidentified contract raised contract error 10"
         );
         assert_eq!(rejected.details, Some(json!({"contractError": 10})));
+        // EVAL-001 on f1b6ac1: a network_unavailable reply keeps its sender's code and text. Its
+        // class names the retry to a host; this client writes no instruction of its own.
+        let unavailable = refusal(
+            503,
+            br#"{"code":"network_unavailable","error":"The rail network is unavailable."}"#,
+        );
+        assert_eq!(
+            (unavailable.code, unavailable.api_code.as_deref()),
+            (
+                crate::provider::NETWORK_UNAVAILABLE,
+                Some("network_unavailable")
+            )
+        );
+        assert_eq!(
+            unavailable.message,
+            "Allowit returned HTTP 503: The rail network is unavailable"
+        );
+        assert!(!unavailable.message.contains("request ID"));
+        // A failure of the server itself is neither that nor a refusal.
+        assert!(!server_failed(&unavailable));
+        assert!(server_failed(&refusal(500, b"{}")) && !server_failed(&refusal(409, b"{}")));
         // A hostile rule name is no identifier and stays out of the details.
         let hostile = reply(
             json!({"code": "policy_denied", "details": {"rule": "payment_limit\u{1b}[2J", "contractError": 18}}),

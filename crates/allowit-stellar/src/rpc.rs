@@ -175,9 +175,9 @@ pub fn find_account(rpc: &dyn Rpc, address: &str) -> Result<Option<AccountState>
 }
 /// The one entry of a `getLedgerEntries` reply for one account key, or `None` when the reply
 /// holds no entry. Only a well-formed reply establishes an absence: a valid ledger with an empty
-/// list, or with no list. More than one entry for the one key, a reply without a valid ledger
-/// and a list of another form are failed reads, because a missing account is a definite refusal
-/// of its role.
+/// list, or with no list. More than one entry for the one key, an empty reply without a valid
+/// ledger and a list of another form are failed reads, because a missing account is a definite
+/// refusal of its role. The ledger of a reply that holds its one entry is the caller's to check.
 fn account_entry(value: &Value) -> Result<Option<&Value>> {
     let ledger = owner_observation::ledger(&value["latestLedger"]).is_ok();
     match value.get("entries") {
