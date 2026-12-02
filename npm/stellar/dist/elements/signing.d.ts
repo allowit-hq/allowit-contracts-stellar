@@ -1,3 +1,4 @@
+import type { OwnerStep } from '@allowit/core';
 import { type Data } from './base.js';
 import { StepRefusal } from '../refusal.js';
 export { StepRefusal };
@@ -13,14 +14,8 @@ type Fallback = 'wallet_unavailable' | 'wallet_signing_failed';
  * code, also when its own `code` has the spelling of a catalogue code.
  */
 export declare const failure: (error: unknown, fallback: Fallback) => Failure;
-/** The owner step that the server prepared. `payload` is a base64 transaction envelope; `hash` is its transaction hash. */
-export interface OwnerStep {
-    action: string;
-    payload: string;
-    hash: string;
-    expiresAt: number;
-    explorer?: string | null;
-}
+/** The owner step that the server prepared: Core's type. `payload` is a base64 transaction envelope; `hash` is its transaction hash. */
+export type { OwnerStep };
 export declare function ownerStep(value: unknown): OwnerStep | null;
 /** The transaction hash of `payload` on `network`. The owner signs nothing whose hash differs from the reviewed step. */
 export declare function payloadHash(payload: string, network: string): Promise<string>;

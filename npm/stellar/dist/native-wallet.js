@@ -145,7 +145,7 @@ export function nativeSetupTransaction(terms) {
  * with it, and `nativeSetupOf` builds the setup of given bytes again with it: bytes are a setup only when this
  * builder makes exactly them.
  */
-function buildSetup({ network, owner, sequence, wallet, agent, server, funding, expiresAt, asset }, memo) {
+function buildSetup({ network, owner, sequence, wallet, agent, server, funding, expiresAt, asset }, memo, fee = '100') {
     const issued = issuedAsset(asset);
     roles(owner, wallet, agent, server);
     if (!/^[0-9]{1,19}$/.test(sequence))
@@ -154,7 +154,7 @@ function buildSetup({ network, owner, sequence, wallet, agent, server, funding, 
         throw new Error('The setup time bound is invalid.');
     const signer = (ed25519PublicKey, weight) => ({ ed25519PublicKey, weight });
     const builder = new TransactionBuilder(new Account(owner, sequence), {
-        fee: '100', networkPassphrase: networkPassphrase(network), timebounds: { minTime: 0, maxTime: expiresAt }, memo,
+        fee, networkPassphrase: networkPassphrase(network), timebounds: { minTime: 0, maxTime: expiresAt }, memo,
     })
         .addOperation(Operation.createAccount({ destination: wallet, startingBalance: decimal(walletStartingBalance(funding, issued !== null)) }));
     if (issued) {
@@ -172,7 +172,7 @@ function buildSetup({ network, owner, sequence, wallet, agent, server, funding, 
     }))
         .build();
 }
-export function nativeSetupOf(payload, network) {
+export function nativeSetupOf(payload, network, recorded = false) {
     let tx;
     try {
         const parsed = TransactionBuilder.fromXDR(payload, networkPassphrase(network));
@@ -237,7 +237,10 @@ export function nativeSetupOf(payload, network) {
         const sequence = BigInt(tx.sequence) - 1n, expiresAt = Number(tx.timeBounds?.maxTime);
         if (sequence < 0n || tx.memo.type !== 'hash')
             return null;
-        const rebuilt = buildSetup({ network, owner, sequence: sequence.toString(), wallet, agent, server, funding: facts.funding, expiresAt, asset: facts.asset }, tx.memo);
+        const paid = BigInt(tx.fee), count = BigInt(tx.operations.length);
+        if (recorded && (paid % count !== 0n || paid / count < 100n))
+            return null;
+        const rebuilt = buildSetup({ network, owner, sequence: sequence.toString(), wallet, agent, server, funding: facts.funding, expiresAt, asset: facts.asset }, tx.memo, recorded ? (paid / count).toString() : '100');
         return hex(rebuilt.hash()) === hex(tx.hash()) ? facts : null;
     }
     catch {
@@ -417,11 +420,12 @@ export function nativeSetupDifference(setup, asked) {
 /**
  * What signed setup bytes are: their hash, their roles, the asset of their wallet, the amount of that asset that they
  * fund it with, as decimal text, and their own time bound. Null for bytes that are no setup of this network. The
- * signed bytes decide; saved metadata is unsigned.
+ * signed bytes decide; saved metadata is unsigned. `recorded` reads a setup of the ledger history with the fee that it
+ * paid (`nativeSetupOf`).
  */
-export function signedNativeSetupOf(signedPayload, network) {
+export function signedNativeSetupOf(signedPayload, network, recorded = false) {
     const id = canonicalNetwork(network);
-    const setup = id ? nativeSetupOf(signedPayload, id) : null;
+    const setup = id ? nativeSetupOf(signedPayload, id, recorded) : null;
     if (!id || !setup)
         return null;
     try {

@@ -111,7 +111,8 @@ async function setupRoles(network: string, intent: OwnerIntent, send: typeof fet
   const records = object(body) && object(body._embedded) ? body._embedded.records : null;
   const first: unknown = Array.isArray(records) ? records[0] : null;
   if (!object(first) || first.successful !== true || typeof first.envelope_xdr !== 'string') throw unread(what);
-  const setup = signedNativeSetupOf(first.envelope_xdr, network);
+  // The ledger holds this transaction: it is read with the fee that it paid, whichever host of the rail built it.
+  const setup = signedNativeSetupOf(first.envelope_xdr, network, true);
   if (!setup || setup.wallet !== intent.wallet) throw unread(what);
   if (setup.owner !== intent.owner) throw new OwnerStepRefused('Another account than yours set this wallet account up.');
   return {agent: setup.agent, server: setup.server};
@@ -132,7 +133,7 @@ type Verifier = {
 };
 
 const inputLimit = 512 * 1024;
-const verifierHash = '154c2e15cf6145914b415583a91675bc558a76f9195dab27af24753256ce4fd4';
+const verifierHash = 'bf57cd4d1b7995be73c87bfc9b1a08c31a3dba4b2b3fd341b52549947217aa03';
 let verifier: Promise<Verifier> | undefined;
 
 async function loadVerifier(): Promise<Verifier> {

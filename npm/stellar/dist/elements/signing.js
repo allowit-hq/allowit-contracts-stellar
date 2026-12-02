@@ -235,10 +235,10 @@ export function ownerSignElement() {
                     // The step is compared with what the owner asked for before the wallet opens. The owner's account of that
                     // request signs.
                     const owner = await ownerStepCheck(id, step, data);
+                    const { signWalletTransaction } = await import('./wallet.js');
                     // The owner cancelled while the ledger was read: an element that its host removed opens no wallet.
                     if (!this.isConnected)
                         return;
-                    const { signWalletTransaction } = await import('./wallet.js');
                     status.textContent = 'Waiting for the wallet…';
                     const signedPayload = await signWalletTransaction(step.payload, owner, id);
                     // The envelope shows another transaction, or no owner signature. It never shows another signer.

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import test from 'node:test';
-import {Keypair} from '@stellar/stellar-sdk/base';
+import {Keypair, Networks, TransactionBuilder, xdr} from '@stellar/stellar-sdk/base';
 import {chainFacts, ownerIntentOf, verifyOwnerStep} from '../dist/owner-verifier.js';
 import {ownerStepCheck} from '../dist/elements/signing.js';
 import {nativeSetupTransaction} from '../dist/native-wallet.js';
@@ -24,10 +24,14 @@ const record = facts => ({
     {key: facts.address, weight: facts.masterWeight, type: 'ed25519_public_key'}],
 });
 /** The signed setup transaction of the fixture's wallet account, as the ledger history holds it. */
-function setupEnvelope(roles, owner = key(accounts.owner)) {
+function setupEnvelope(roles, owner = key(accounts.owner), feePerOperation = 100) {
   const wallet = key(accounts.wallet);
-  const tx = nativeSetupTransaction({network, owner: owner.publicKey(), sequence: '7', wallet: wallet.publicKey(), agent: roles.agent,
+  let tx = nativeSetupTransaction({network, owner: owner.publicKey(), sequence: '7', wallet: wallet.publicKey(), agent: roles.agent,
     server: roles.server, funding: 50_000_000n, requestId: 'setup-0001', expiresAt: now - 86_400});
+  // Another host of the rail, such as its command line, builds the same setup with the fee that its owner chose.
+  const envelope = xdr.TransactionEnvelope.fromXDR(tx.toXDR(), 'base64');
+  envelope.v1.tx.fee = feePerOperation * tx.operations.length;
+  tx = TransactionBuilder.fromXDR(envelope.toXDR('base64'), Networks.TESTNET);
   tx.sign(owner, wallet);
   return tx.toXDR();
 }
@@ -134,6 +138,16 @@ test('the roles of a wallet account are those of its own setup transaction, and 
   ledger(t, resume);
   await assert.rejects(ownerStepCheck(network, resume.step, {network, step: resume.step, intent: {...resume.intent, agent: other}}),
     /was set up for the agent key .+ This step was not signed\.$/);
+  // A wallet account that another host of the rail set up, with another fee for each operation, is read as it is.
+  for (const fee of [250, 100_000]) {
+    ledger(t, resume, replies => ({...replies, [url('/transactions?order=asc&limit=1')]:
+      () => json({_embedded: {records: [{successful: true, envelope_xdr: setupEnvelope(resume.chain.roles, key(accounts.owner), fee)}]}})}));
+    assert.equal(await ownerStepCheck(network, resume.step, data(resume)), resume.chain.owner.address, `a setup that paid ${fee} for each operation`);
+  }
+  // A fee that is not the same for each operation, or below the network's base fee, is no setup of the rail's builder.
+  ledger(t, resume, replies => ({...replies, [url('/transactions?order=asc&limit=1')]:
+    () => json({_embedded: {records: [{successful: true, envelope_xdr: setupEnvelope(resume.chain.roles, key(accounts.owner), 99)}]}})}));
+  await assert.rejects(ownerStepCheck(network, resume.step, data(resume)), error => error.code === 'network_unavailable');
   // The setup of the wallet account is another owner's: the page does not act on it.
   ledger(t, resume, replies => ({...replies, [url('/transactions?order=asc&limit=1')]:
     () => json({_embedded: {records: [{successful: true, envelope_xdr: setupEnvelope(resume.chain.roles, key(accounts.other))}]}})}));

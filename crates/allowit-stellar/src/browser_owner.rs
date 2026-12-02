@@ -110,25 +110,45 @@ struct Input {
     now: u64,
 }
 
-/// Base units of a decimal amount. XLM and every issued Stellar asset have seven decimals.
+/// Base units of a decimal amount, read as the service reads the owner's amount: a plain
+/// decimal with a point, where zeros after the last decimal place change nothing and zero is an
+/// amount. XLM and every issued Stellar asset have seven decimals.
 fn units(amount: &str) -> Result<i128> {
-    let (whole, fraction) = amount.split_once('.').unwrap_or((amount, ""));
-    if whole.is_empty()
-        || fraction.len() > 7
+    let no_amount = || "The amount of the owner's request is no decimal amount".to_owned();
+    let amount = amount.trim().replace('_', "");
+    let (whole, fraction) = amount.split_once('.').unwrap_or((&amount, ""));
+    if whole.is_empty() && fraction.is_empty()
+        || amount.ends_with('.')
         || !whole
             .bytes()
             .chain(fraction.bytes())
             .all(|b| b.is_ascii_digit())
     {
-        return Err("The amount of the owner's request is no decimal amount".into());
+        return Err(no_amount());
     }
-    let whole = whole.parse::<i64>().map_err(crate::err)? as i128;
-    let fraction_units = fraction.parse::<i64>().unwrap_or(0) as i128;
+    let fraction = fraction.trim_end_matches('0');
+    if fraction.len() > 7 {
+        return Err(no_amount());
+    }
+    let out_of_range = || "The amount of the owner's request is out of range".to_owned();
+    let whole = if whole.is_empty() {
+        0
+    } else {
+        i128::from(whole.parse::<i64>().map_err(|_| out_of_range())?)
+    };
+    let fraction_units = i128::from(fraction.parse::<i64>().unwrap_or(0));
     let value = whole * 10_000_000 + fraction_units * 10_i128.pow(7 - fraction.len() as u32);
-    if value <= 0 || value > i128::from(i64::MAX) {
-        return Err("The amount of the owner's request is out of range".into());
+    if value > i128::from(i64::MAX) {
+        return Err(out_of_range());
     }
     Ok(value)
+}
+/// The amount of a step that moves funds: a transfer of nothing is no funding.
+fn funding_units(amount: Option<&str>) -> Result<i128> {
+    match units(amount.ok_or("The owner's request names no amount")?)? {
+        0 => Err("The amount of the owner's request is zero".into()),
+        value => Ok(value),
+    }
 }
 /// A decimal amount of base units, without trailing zeros.
 fn decimal(units: i128) -> String {
@@ -575,12 +595,7 @@ fn contract_action(
             asset: asset_contract,
             from: intent.owner.clone(),
             to: wallet()?,
-            amount: units(
-                intent
-                    .amount
-                    .as_deref()
-                    .ok_or("The owner's request names no amount")?,
-            )?,
+            amount: funding_units(intent.amount.as_deref())?,
         }),
         "extend" => {
             let [
@@ -645,13 +660,7 @@ fn account_action(
     };
     let action = match intent.action.as_str() {
         "fund" => WalletAction::Fund {
-            units: i64::try_from(units(
-                intent
-                    .amount
-                    .as_deref()
-                    .ok_or("The owner's request names no amount")?,
-            )?)
-            .map_err(crate::err)?,
+            units: i64::try_from(funding_units(intent.amount.as_deref())?).map_err(crate::err)?,
         },
         "pause" => WalletAction::Pause,
         "resume" => WalletAction::Resume,
@@ -1111,15 +1120,17 @@ mod tests {
             .unwrap()
             .constructor_args()
             .unwrap();
-        let funding = x::ScVal::Vec(Some(
+        // An amount of zero moves nothing: the service's builder states no funding for it.
+        let pairs = if units > 0 {
             vec![x::ScVal::Vec(Some(
                 vec![x::ScVal::Address(addr(&c.asset)), money(units)]
                     .try_into()
                     .unwrap(),
             ))]
-            .try_into()
-            .unwrap(),
-        ));
+        } else {
+            vec![]
+        };
+        let funding = x::ScVal::Vec(Some(pairs.try_into().unwrap()));
         let bytes = |value: &[u8]| x::ScVal::Bytes(x::ScBytes(value.to_vec().try_into().unwrap()));
         let call = x::InvokeContractArgs {
             contract_address: addr(&crate::admin::deployer_address(NETWORK).unwrap()),
@@ -1144,7 +1155,7 @@ mod tests {
             executable: x::ContractExecutable::Wasm(x::Hash(c.module_digest)),
             constructor_args: constructor.clone().try_into().unwrap(),
         };
-        let children = vec![
+        let mut children = vec![
             x::SorobanAuthorizedInvocation {
                 function: x::SorobanAuthorizedFunction::CreateContractV2HostFn(create),
                 sub_invocations: vec![x::SorobanAuthorizedInvocation {
@@ -1173,6 +1184,9 @@ mod tests {
                 sub_invocations: Default::default(),
             },
         ];
+        if units == 0 {
+            children.truncate(1);
+        }
         (call, children)
     }
     /// The honest step of `action` on a contract wallet of `kind`.
@@ -1339,6 +1353,58 @@ mod tests {
         for case in honest() {
             case.check()
                 .unwrap_or_else(|reason| panic!("{}: {reason}", case.name));
+        }
+    }
+    /// The amount of the owner's request is read as the service reads it: zeros after the last
+    /// decimal place change nothing, and a creation with an amount of zero moves nothing. A
+    /// service prepares the same step for each of these texts, so each is admitted.
+    #[test]
+    fn the_browser_verifier_reads_the_owners_amount_as_the_service_reads_it() {
+        for case in [
+            contract_case("simple", "create_wallet"),
+            contract_case("standard", "fund"),
+            account_case("fund", None),
+        ] {
+            for amount in ["1.5", "1.50", "1.50000000", " 1.5 ", "01.5", "1.5_0"] {
+                let mut same = case.clone();
+                same.intent["amount"] = json!(amount);
+                same.check()
+                    .unwrap_or_else(|reason| panic!("{} with {amount:?}: {reason}", case.name));
+            }
+            for amount in ["1.50000001", "1,5", "1.", ".", "", "1.5 XLM", "-1.5"] {
+                let mut none = case.clone();
+                none.intent["amount"] = json!(amount);
+                assert!(
+                    refusal(&none).contains("no decimal amount"),
+                    "{} with {amount:?}: {}",
+                    case.name,
+                    refusal(&none)
+                );
+            }
+        }
+        // A creation that funds nothing: the service omits the transfer for an amount of zero
+        // and for no amount.
+        let c = contract_config("standard", 20_000_000);
+        let (call, children) = creation(&c, 0);
+        let unfunded = contract_case("standard", "create_wallet")
+            .changed("no funding", |tx| set_call(tx, call, children));
+        for amount in [Some("0"), Some("0.0"), Some("0.00000000"), None] {
+            let mut asked = unfunded.clone();
+            match amount {
+                Some(amount) => asked.intent["amount"] = json!(amount),
+                None => drop(asked.intent.as_object_mut().unwrap().remove("amount")),
+            }
+            asked
+                .check()
+                .unwrap_or_else(|reason| panic!("a creation with {amount:?}: {reason}"));
+        }
+        // A funding step of zero is no funding.
+        for mut zero in [
+            contract_case("standard", "fund"),
+            account_case("fund", None),
+        ] {
+            zero.intent["amount"] = json!("0");
+            assert!(refusal(&zero).contains("is zero"), "{}", refusal(&zero));
         }
     }
     fn payment(tx: &mut x::Transaction, index: usize, change: impl FnOnce(&mut x::PaymentOp)) {

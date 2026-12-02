@@ -1,3 +1,4 @@
+import type {OwnerStep} from '@allowit/core';
 import {canonicalNetwork, networkPassphrase, strkey} from '../plugin.js';
 import {base, emit, expiry, h, type Data} from './base.js';
 import {link} from './display.js';
@@ -23,8 +24,8 @@ export const failure = (error: unknown, fallback: Fallback): Failure =>
   ({code: error instanceof StepRefusal ? error.code : fallback, message: error instanceof Error ? error.message : String(error)});
 const hex = (bytes: Uint8Array) => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 
-/** The owner step that the server prepared. `payload` is a base64 transaction envelope; `hash` is its transaction hash. */
-export interface OwnerStep {action: string; payload: string; hash: string; expiresAt: number; explorer?: string | null}
+/** The owner step that the server prepared: Core's type. `payload` is a base64 transaction envelope; `hash` is its transaction hash. */
+export type {OwnerStep};
 export function ownerStep(value: unknown): OwnerStep | null {
   if (!value || typeof value !== 'object') return null;
   const v = value as Record<string, unknown>;
@@ -232,9 +233,9 @@ export function ownerSignElement() {
           // The step is compared with what the owner asked for before the wallet opens. The owner's account of that
           // request signs.
           const owner = await ownerStepCheck(id, step, data);
+          const {signWalletTransaction} = await import('./wallet.js');
           // The owner cancelled while the ledger was read: an element that its host removed opens no wallet.
           if (!this.isConnected) return;
-          const {signWalletTransaction} = await import('./wallet.js');
           status.textContent = 'Waiting for the wallet…';
           const signedPayload = await signWalletTransaction(step.payload, owner, id);
           // The envelope shows another transaction, or no owner signature. It never shows another signer.
