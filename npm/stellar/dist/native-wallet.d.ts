@@ -96,6 +96,12 @@ export interface NativeSetupFacts {
     funding: bigint;
 }
 export declare function nativeSetupOf(payload: string, network: string): NativeSetupFacts | null;
+/**
+ * What an account can send now of XLM, in stroops: its XLM above its own reserve and what it offers for sale. Null
+ * when the account record lacks a field that the reserve and the liabilities need: a partial record could refuse an
+ * owner who can pay, or pass one who cannot, so the caller stops as for a failed read.
+ */
+export declare function spendableXlm(account: Record<string, unknown>): bigint | null;
 /** The roles and funding of a Native wallet account's setup. */
 export interface NativeSetupInput {
     network: string;
@@ -131,6 +137,11 @@ export interface PreparedNativeSetup {
 /**
  * Prepares the setup of the wallet account of an agent: one transaction from the owner's own sequence. The account's
  * own key is random; it signs the creation once, beside the owner, in `complete`.
+ *
+ * It first reads the owner's account, and refuses before any signature a setup that the account cannot pay for. An
+ * owner address without an account on the network is `owner_account_unfunded`. An account that cannot send the XLM
+ * that the wallet starts with and the fee of the setup, or the funding in an issued asset, is `owner_balance_low`.
+ * Each refusal is a `StepRefusal` with that code, and its message says what the owner does next.
  */
 export declare function prepareNativeSetup({ network, owner, agent, server, amount, asset, fetch: send }: NativeSetupInput): Promise<PreparedNativeSetup>;
 /**
@@ -165,7 +176,8 @@ export declare function signedNativeSetupOf(signedPayload: string, network: stri
  * Core's `keypairSetup.checkAsset`. `payload` is signed setup bytes, which must set up a wallet of that asset, or the
  * funding step that the server prepared, which must pay the wallet in it, in the encoding that the rail builds. Throws
  * an error whose `code` is `asset_mismatch` otherwise, for a payload that is neither, and when `asset` is no Stellar
- * asset. The check is of the asset only.
+ * asset. The check is of the asset only. It signs and sends nothing, and its texts say nothing of the steps before it:
+ * the SDK also calls it on a setup that the owner has just signed.
  */
 export declare function checkNativeAsset(payload: string, network: string, asset?: NativeWalletAsset | null | undefined): void;
 /** Sends signed setup bytes to Horizon. The ledger of the successful transaction, or null without a certain answer. */

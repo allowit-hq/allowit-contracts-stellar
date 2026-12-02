@@ -76,7 +76,7 @@ export function ownerIntentOf(value: unknown): OwnerIntent | null {
   };
 }
 
-const unread = (what: string) => new OwnerStepRefused(`${what} could not be read from the network, so this step cannot be compared with your request. Nothing was signed. Try again.`, 'network_unavailable');
+const unread = (what: string) => new OwnerStepRefused(`${what} could not be read from the network, so this step cannot be compared with your request and was not signed. Try again.`, 'network_unavailable');
 
 /** An account of the public ledger history, or a refusal: an account that cannot be read proves nothing. */
 async function account(network: string, address: string, what: string, send: typeof fetch): Promise<AccountFacts> {
@@ -113,7 +113,7 @@ async function setupRoles(network: string, intent: OwnerIntent, send: typeof fet
   if (!object(first) || first.successful !== true || typeof first.envelope_xdr !== 'string') throw unread(what);
   const setup = signedNativeSetupOf(first.envelope_xdr, network);
   if (!setup || setup.wallet !== intent.wallet) throw unread(what);
-  if (setup.owner !== intent.owner) throw new OwnerStepRefused('Another account than yours set this wallet account up. Nothing was signed.');
+  if (setup.owner !== intent.owner) throw new OwnerStepRefused('Another account than yours set this wallet account up.');
   return {agent: setup.agent, server: setup.server};
 }
 
@@ -132,7 +132,7 @@ type Verifier = {
 };
 
 const inputLimit = 512 * 1024;
-const verifierHash = 'e3813e6df3b09bfb92efdd917c71ceb8b87a0a45eea105efa050ee6bc1b57845';
+const verifierHash = '16d3403e07a4b9e3b31823251303779faa911b21c914b559fbfa5b1c891632fd';
 let verifier: Promise<Verifier> | undefined;
 
 async function loadVerifier(): Promise<Verifier> {

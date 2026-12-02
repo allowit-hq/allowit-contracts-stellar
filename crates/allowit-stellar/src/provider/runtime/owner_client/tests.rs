@@ -97,6 +97,113 @@ fn native_setup_retains_before_sign_and_recovers_lost_reply_without_another_sign
         1
     );
 }
+/// A chain that holds no account for `address`: nobody funded it, or its owner closed it.
+struct Without {
+    chain: Chain,
+    address: String,
+}
+impl crate::rpc::Rpc for Without {
+    fn call(&self, method: &str, params: Value) -> crate::Result<Value> {
+        let asked = params["keys"]
+            .as_array()
+            .and_then(|keys| match keys.as_slice() {
+                [key] => crate::read::<stellar_xdr::LedgerKey>(key.as_str()?).ok(),
+                _ => None,
+            });
+        if method == "getLedgerEntries"
+            && let Some(stellar_xdr::LedgerKey::Account(key)) = asked
+        {
+            let stellar_xdr::PublicKey::PublicKeyTypeEd25519(key) = key.account_id.0;
+            if crate::account_for_public_key(&key.0) == self.address {
+                return Ok(json!({"latestLedger": 120, "entries": []}));
+            }
+        }
+        self.chain.call(method, params)
+    }
+}
+/// TASK-1249: the setup reads the owner's account first. An owner address without an account is
+/// the owner's to fund: the refusal reaches the host with `owner_account_unfunded` and that next
+/// step, before any signature and with nothing retained to resume.
+#[test]
+fn a_setup_whose_owner_has_no_account_is_the_owners_refusal_before_any_signature() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().canonicalize().unwrap().join("proof")).unwrap();
+    let c = selection().config;
+    let runtime = Runtime::from_rpc(Arc::new(Without {
+        chain: Chain::new(c.clone()),
+        address: c.owner.clone(),
+    }));
+    let request = SetupRequest {
+        network: c.network.clone(),
+        owner: c.owner.clone(),
+        agent: c.agent.clone(),
+        server: c.server.clone(),
+        request_id: "setup-unfunded-001".into(),
+        fee_per_operation: 100,
+        asset: None,
+        funding: None,
+    };
+    let signer = key();
+    let error =
+        workflow::configure_native(&runtime, &store, &request, &signer, &|| Ok(wire::now()))
+            .unwrap_err();
+    assert_eq!(error.api_code.as_deref(), Some("owner_account_unfunded"));
+    assert_eq!(error.message, crate::rpc::OWNER_ACCOUNT_NOT_FOUND);
+    assert!(error.message.contains("Send XLM to that address"));
+    // A refusal, not an unknown outcome.
+    assert!(error.config);
+    assert_eq!(signer.calls.load(Ordering::SeqCst), 0);
+    let saved: Option<Value> = store.load(&request.request_id).unwrap();
+    assert!(saved.is_none_or(|record| record["signedXdr"].is_null()));
+    // Any other failed read of the account stays one validation failure.
+    struct Broken;
+    impl crate::rpc::Rpc for Broken {
+        fn call(&self, _: &str, _: Value) -> crate::Result<Value> {
+            Ok(json!({"entries": "none"}))
+        }
+    }
+    let other = workflow::configure_native(
+        &Runtime::from_rpc(Arc::new(Broken)),
+        &store,
+        &SetupRequest {
+            request_id: "setup-unread-001".into(),
+            ..request
+        },
+        &signer,
+        &|| Ok(wire::now()),
+    )
+    .unwrap_err();
+    assert_eq!(other.api_code, None);
+}
+/// TASK-1249: an owner step on a Native wallet reads the wallet account. A wallet address without
+/// an account is absent at the ledger of the read: the refusal reaches the host with
+/// `wallet_closed` and the owner's next step.
+#[test]
+fn an_owner_step_on_a_wallet_without_an_account_is_wallet_closed() {
+    let native = native_selection();
+    let client = OwnerClient::with_authority(
+        &authority("http://127.0.0.1:1"),
+        "http://localhost:5173",
+        &native.config.owner,
+    )
+    .unwrap();
+    // The fixture chain holds the wallet account of the selection.
+    let chain = Chain::new(native.config.clone());
+    client.verify_binding(&native, &chain).unwrap();
+    let closed = Without {
+        chain,
+        address: native.config.wallet.clone(),
+    };
+    let error = client.verify_binding(&native, &closed).unwrap_err();
+    assert_eq!(error.api_code.as_deref(), Some("wallet_closed"));
+    assert_eq!(error.message, crate::rpc::WALLET_ACCOUNT_NOT_FOUND);
+    assert!(
+        error
+            .message
+            .contains("set up a new wallet for this policy")
+    );
+    assert!(error.config);
+}
 /// The CLI's setup funds the wallet in its one owner transaction: the starting balance holds the
 /// reserve, the float and the owner's amount, and the owner's account is its source. The request
 /// binds the amount, so the same request ID with another amount signs nothing.
@@ -734,7 +841,7 @@ fn a_resumed_setup_of_another_asset_than_the_owner_confirmed_is_refused_and_send
                 request_id: id,
                 fee_per_operation: "100",
                 amount: Some("20"),
-                asset: Some(asset),
+                asset,
             },
             &|_| Ok(Runtime::from_rpc(chain.clone())),
         )
@@ -774,7 +881,7 @@ fn a_setup_signs_no_transaction_when_the_template_asset_differs_from_the_confirm
     // One run against a server whose template of Testnet is in `template`, with `asset`
     // confirmed: the outcome, the owner's signatures, the sends and whether a request is kept.
     let run = |template: &crate::host::owner::NativeWalletAsset,
-               asset: Option<&crate::host::owner::NativeWalletAsset>,
+               asset: &crate::host::owner::NativeWalletAsset,
                amount: Option<&str>| {
         let mut plan = wire::Plan::new(&c.owner);
         let identity =
@@ -832,7 +939,7 @@ fn a_setup_signs_no_transaction_when_the_template_asset_differs_from_the_confirm
     };
     for (template, asset) in [(&usdc, &xlm), (&xlm, &usdc), (&usdc, &other_issuer)] {
         for amount in [Some("20"), None] {
-            let (outcome, signatures, sent, kept, registered) = run(template, Some(asset), amount);
+            let (outcome, signatures, sent, kept, registered) = run(template, asset, amount);
             let refused = outcome.unwrap_err();
             assert_eq!(
                 refused.api_code.as_deref(),
@@ -853,14 +960,14 @@ fn a_setup_signs_no_transaction_when_the_template_asset_differs_from_the_confirm
     }
     // The confirmed asset is the template's: the sign-in and the one setup transaction.
     for (asset, symbol) in [(&usdc, "USDC"), (&xlm, "XLM")] {
-        let (outcome, signatures, sent, kept, registered) = run(asset, Some(asset), Some("20"));
+        let (outcome, signatures, sent, kept, registered) = run(asset, asset, Some("20"));
         let outcome = outcome.map_err(|e| e.message).unwrap();
         assert_eq!(outcome["configuration"]["assetSymbol"], symbol);
         assert_eq!(outcome["registered"], true);
         assert_eq!((signatures, sent, kept, registered), (2, 1, true, 1));
     }
-    // A setup that moves no amount and whose owner confirmed no asset takes the template's.
-    let (outcome, signatures, sent, ..) = run(&usdc, None, None);
+    // A setup that moves no amount is set up in the confirmed asset of the template too.
+    let (outcome, signatures, sent, ..) = run(&usdc, &usdc, None);
     assert_eq!(
         outcome.map_err(|e| e.message).unwrap()["configuration"]["assetSymbol"],
         "USDC"
@@ -1306,6 +1413,102 @@ fn funded_wallet_receipt_and_restart_preserve_exact_signed_bytes_and_single_owne
             .iter()
             .all(|s| s["payload"] == signed)
     );
+}
+
+/// TASK-1333: the server refuses an owner preparation with its own code and text, and the
+/// workflow's error keeps them. Nothing reaches the owner's signer, and the same workflow ID
+/// continues when the server prepares the step.
+#[test]
+#[cfg_attr(not(feature = "e2e"), ignore = "end-to-end: run with --features e2e")]
+fn a_refused_owner_preparation_keeps_the_servers_code_and_text_and_its_workflow_resumes() {
+    const HELD: &str = "Every sending account of this server is sending an operation. Nothing was prepared. Send the request again in a few seconds.";
+    let selected = selection();
+    let now = wire::now();
+    let mut plan = wire::Plan::new(&account(11));
+    plan.owner_prepare = Some(
+        json!({"policyId":selected.policy.id,"step":fund_step(&selected.config,10_000_000,now)}),
+    );
+    plan.prepare_refusals = vec![
+        // A typed refusal: the server knows the outcome.
+        (
+            409,
+            json!({"error":"The policy was built with another Core release. Approve it again.",
+                "code":"policy_build_identity_changed","details":{"reason":"Core 0.19.1"}}),
+        ),
+        // Every sending account of the server is held: a server error with the server's code
+        // and its advice. The outcome of a server error is unknown to this client.
+        (503, json!({"error":HELD,"code":"sending_unavailable"})),
+        // A server error without a code leaves the outcome unknown.
+        (503, json!({"error":"upstream"})),
+    ];
+    let server = wire::Server::new(plan);
+    let mut client = OwnerClient::with_authority(
+        &authority(&server.url),
+        "http://localhost:5173",
+        &account(11),
+    )
+    .unwrap();
+    let signer = key();
+    client.authenticate(&signer, now).unwrap();
+    let prior = signer.calls.load(Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().canonicalize().unwrap().join("proof")).unwrap();
+    let mut chain = Chain::new(selected.config.clone());
+    chain.server = Some(server.state.clone());
+    let fund = || {
+        client.fund(
+            OwnerCapabilities {
+                store: &store,
+                rpc: &chain,
+                signer: &signer,
+                clock: &|| Ok(now),
+            },
+            &selected,
+            "fund-refused-001",
+            "1",
+            10_000,
+        )
+    };
+    let typed = fund().unwrap_err();
+    assert_eq!((typed.code, typed.status), (4, Some(409)));
+    assert_eq!(
+        typed.api_code.as_deref(),
+        Some("policy_build_identity_changed")
+    );
+    assert!(
+        typed
+            .message
+            .ends_with("The policy was built with another Core release. Approve it again."),
+        "{typed}"
+    );
+    assert_eq!(typed.detail("reason"), Some("Core 0.19.1"));
+    let held = fund().unwrap_err();
+    assert_eq!((held.code, held.status), (5, Some(503)));
+    assert_eq!(held.api_code.as_deref(), Some("sending_unavailable"));
+    assert_eq!(
+        held.message,
+        format!("Allowit returned HTTP 503: {HELD} (retain this workflow ID)")
+    );
+    let untyped = fund().unwrap_err();
+    assert_eq!(
+        (
+            untyped.code,
+            untyped.api_code.as_deref(),
+            untyped.message.as_str()
+        ),
+        (
+            5,
+            None,
+            "Owner preparation is unavailable; retain this workflow ID"
+        )
+    );
+    // No refusal signed or submitted anything.
+    assert_eq!(signer.calls.load(Ordering::SeqCst), prior);
+    assert_eq!(server.calls("/api/native/owner/submit"), 0);
+    // The same workflow ID continues with the step that the server then prepares.
+    assert_eq!(fund().unwrap().state, "funded");
+    assert_eq!(signer.calls.load(Ordering::SeqCst), prior + 1);
+    assert_eq!(server.calls("/api/native/owner/prepare"), 4);
 }
 
 #[cfg(unix)]

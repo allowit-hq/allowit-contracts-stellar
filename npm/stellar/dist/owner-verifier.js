@@ -41,7 +41,7 @@ export function ownerIntentOf(value) {
         ...(amount === undefined ? {} : { amount }), ...(codeHash === undefined ? {} : { codeHash }),
     };
 }
-const unread = (what) => new OwnerStepRefused(`${what} could not be read from the network, so this step cannot be compared with your request. Nothing was signed. Try again.`, 'network_unavailable');
+const unread = (what) => new OwnerStepRefused(`${what} could not be read from the network, so this step cannot be compared with your request and was not signed. Try again.`, 'network_unavailable');
 /** An account of the public ledger history, or a refusal: an account that cannot be read proves nothing. */
 async function account(network, address, what, send) {
     const response = await horizonGet(network, `/accounts/${address}`, send);
@@ -84,7 +84,7 @@ async function setupRoles(network, intent, send) {
     if (!setup || setup.wallet !== intent.wallet)
         throw unread(what);
     if (setup.owner !== intent.owner)
-        throw new OwnerStepRefused('Another account than yours set this wallet account up. Nothing was signed.');
+        throw new OwnerStepRefused('Another account than yours set this wallet account up.');
     return { agent: setup.agent, server: setup.server };
 }
 /** What the verifier needs from the network for `intent`, read from the public ledger history. */
@@ -96,7 +96,7 @@ export async function chainFacts(network, intent, send = fetch) {
     return { owner, wallet, roles };
 }
 const inputLimit = 512 * 1024;
-const verifierHash = 'e3813e6df3b09bfb92efdd917c71ceb8b87a0a45eea105efa050ee6bc1b57845';
+const verifierHash = '16d3403e07a4b9e3b31823251303779faa911b21c914b559fbfa5b1c891632fd';
 let verifier;
 async function loadVerifier() {
     const response = await fetch(new URL('./owner-verifier.wasm', import.meta.url));

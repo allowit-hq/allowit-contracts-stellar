@@ -95,7 +95,7 @@ test('a step with a changed destination, amount or action is refused before the 
     await assert.rejects(ownerStepCheck(network, entry.step, data(entry)), error => {
       assert.equal(error.code, 'owner_step_differs', entry.name);
       assert.ok(error.message.includes(entry.refusal), `${entry.name}: ${error.message}`);
-      assert.match(error.message, /You asked to .+\. Nothing was signed\.$/, entry.name);
+      assert.match(error.message, /You asked to .+\. This step was not signed\.$/, entry.name);
       return true;
     });
   }
@@ -111,9 +111,9 @@ test('a step without the owner\'s request, or for another account, is not signed
     return true;
   });
   // No intent, an intent without the reviewed policy, and an action that the check does not know.
-  await refusedAs({network, step: entry.step}, 'invalid', /did not say what you asked for/);
-  await refusedAs({network, step: entry.step, intent: {...entry.intent, reviewed: undefined}}, 'invalid', /did not say what you asked for/);
-  await refusedAs({network, step: entry.step, intent: {...entry.intent, action: 'approve_policy'}}, 'invalid', /did not say what you asked for/);
+  await refusedAs({network, step: entry.step}, 'owner_step_differs', /did not say what you asked for.+This step was not signed\.$/);
+  await refusedAs({network, step: entry.step, intent: {...entry.intent, reviewed: undefined}}, 'owner_step_differs', /did not say what you asked for.+This step was not signed\.$/);
+  await refusedAs({network, step: entry.step, intent: {...entry.intent, action: 'approve_policy'}}, 'owner_step_differs', /did not say what you asked for.+This step was not signed\.$/);
   // The signed-in owner of the page is another account than the owner of the request.
   await refusedAs({...data(entry), owner: key(accounts.other).publicKey()}, 'owner_step_differs', /another account than the signed-in owner/);
   assert.equal(ownerIntentOf(entry.intent).reviewed.source, entry.intent.reviewed.source);
@@ -133,7 +133,7 @@ test('the roles of a wallet account are those of its own setup transaction, and 
   // The page's policy names another agent key than the wallet's setup: nothing restores that key.
   ledger(t, resume);
   await assert.rejects(ownerStepCheck(network, resume.step, {network, step: resume.step, intent: {...resume.intent, agent: other}}),
-    /was set up for the agent key .+ Nothing was signed\.$/);
+    /was set up for the agent key .+ This step was not signed\.$/);
   // The setup of the wallet account is another owner's: the page does not act on it.
   ledger(t, resume, replies => ({...replies, [url('/transactions?order=asc&limit=1')]:
     () => json({_embedded: {records: [{successful: true, envelope_xdr: setupEnvelope(resume.chain.roles, key(accounts.other))}]}})}));
@@ -154,7 +154,7 @@ test('the roles of a wallet account are those of its own setup transaction, and 
     ledger(t, resume, change);
     await assert.rejects(ownerStepCheck(network, resume.step, data(resume)), error => {
       assert.equal(error.code, 'network_unavailable', name);
-      assert.match(error.message, /could not be read from the network, so this step cannot be compared with your request\. Nothing was signed\. Try again\.$/, name);
+      assert.match(error.message, /could not be read from the network, so this step cannot be compared with your request and was not signed\. Try again\.$/, name);
       return true;
     }, name);
   }
@@ -194,7 +194,7 @@ test('the setup of a wallet account is compared with the owner\'s request by the
     await assert.rejects(check(step, request), error => {
       assert.equal(error.code, 'owner_step_differs', name);
       assert.match(error.message, text, name);
-      assert.match(error.message, /Nothing was signed\.$/, name);
+      assert.match(error.message, /This step was not signed\.$/, name);
       return true;
     }, name);
   }

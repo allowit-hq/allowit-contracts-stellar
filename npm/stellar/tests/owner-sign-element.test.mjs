@@ -98,7 +98,7 @@ test('the wallet never opens for a step with a changed destination, amount or ac
     assert.equal(answer.detail.code, 'owner_step_differs', entry.name);
     assert.ok(answer.detail.message.includes(entry.refusal), `${entry.name}: ${answer.detail.message}`);
     assert.equal(answer.status, answer.detail.message, entry.name);
-    assert.match(answer.status, /Nothing was signed\.$/, entry.name);
+    assert.match(answer.status, /This step was not signed\.$/, entry.name);
   }
 });
 
@@ -108,6 +108,6 @@ test('the wallet never opens for a transaction step when the page names no reque
     const answer = await press(t, entry, {network, owner: owner.publicKey(), step: entry.step});
     assert.equal(answer.asked, 0, entry.name);
     assert.equal(answer.type, 'allowit-error', entry.name);
-    assert.match(answer.detail.message, /did not say what you asked for with this step.+Nothing was signed\.$/, entry.name);
+    assert.match(answer.detail.message, /did not say what you asked for with this step.+This step was not signed\.$/, entry.name);
   }
 });

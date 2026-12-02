@@ -184,12 +184,9 @@ fn wallet_asset(asset: Option<&crate::owner::Trustline>) -> owner::NativeWalletA
     }
 }
 /// The asset that the owner confirmed for a setup, checked as the caller's own value: XLM
-/// without an issuer, or an issued Stellar asset that a wallet can hold. An amount without a
-/// confirmed asset is refused by Core's rule. `None` is a setup whose owner confirmed no asset.
-fn confirmed_asset<'a>(r: &owner::Setup<'a>) -> Result<Option<&'a owner::NativeWalletAsset>> {
-    let Some(asset) = r.confirmed_asset()? else {
-        return Ok(None);
-    };
+/// without an issuer, or an issued Stellar asset that a wallet can hold.
+fn confirmed_asset(r: &owner::Setup<'_>) -> Result<()> {
+    let asset = r.asset;
     let valid = match asset.issuer.as_deref() {
         None => asset.symbol == "XLM",
         Some(issuer) => {
@@ -201,7 +198,7 @@ fn confirmed_asset<'a>(r: &owner::Setup<'a>) -> Result<Option<&'a owner::NativeW
             "The confirmed asset is XLM without an issuer, or the code of an issued Stellar asset with its issuer's G account",
         ));
     }
-    Ok(Some(asset))
+    Ok(())
 }
 /// The setup of [`OwnerProvider::setup`]. `open` opens the runtime of the owner's RPC endpoint
 /// after the checks of the caller's own values.
@@ -675,7 +672,7 @@ mod storage_boundary_tests {
                         agent: &str,
                         request_id: &str,
                         amount: Option<&str>,
-                        asset: Option<&owner::NativeWalletAsset>| {
+                        asset: &owner::NativeWalletAsset| {
             let authority = crate::host::config::ServerAuthority::validated(
                 service,
                 "http://localhost:3000",
@@ -714,7 +711,7 @@ mod storage_boundary_tests {
             issuer: None,
         };
         let setup = |networks, agent: &str, request_id: &str, amount: Option<&str>| {
-            setup_of(networks, agent, request_id, amount, Some(&xlm))
+            setup_of(networks, agent, request_id, amount, &xlm)
         };
         let id = "setup-invalid-001";
         for (selected, canonical) in [
@@ -764,13 +761,7 @@ mod storage_boundary_tests {
                     "{selected}"
                 );
             }
-            // An amount without the asset that the owner confirmed is no quantity that an owner
-            // confirmed, and a confirmed asset that is no Stellar asset names nothing.
-            assert_eq!(
-                setup_of(same, &agent, id, Some("20"), None),
-                "A setup that funds the wallet names the asset of its amount",
-                "{selected}"
-            );
+            // A confirmed asset that is no Stellar asset names nothing.
             for (symbol, issuer) in [
                 ("USDC", None),
                 ("XLM", Some(owner.as_str())),
@@ -783,7 +774,7 @@ mod storage_boundary_tests {
                     issuer: issuer.map(Into::into),
                 };
                 assert_eq!(
-                    setup_of(same, &agent, id, Some("20"), Some(&asset)),
+                    setup_of(same, &agent, id, Some("20"), &asset),
                     "The confirmed asset is XLM without an issuer, or the code of an issued Stellar asset with its issuer's G account",
                     "{selected}: {symbol} {issuer:?}"
                 );
@@ -888,7 +879,10 @@ mod storage_boundary_tests {
                     request_id: "setup-network-001",
                     fee_per_operation: "100",
                     amount: None,
-                    asset: None,
+                    asset: &owner::NativeWalletAsset {
+                        symbol: "XLM".into(),
+                        issuer: None,
+                    },
                 },
             )
             .unwrap_err();

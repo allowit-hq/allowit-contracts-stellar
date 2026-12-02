@@ -174,17 +174,33 @@ the route keeps the engine's code and message, for example 409 `params_differ_fr
 route answers 404; the client then reads the status of the newest operation that the journal retains for the policy,
 and a wallet without a retained operation has no report.
 
-A 409 `operation_unresolved` or `operation_changed` leaves the operation open: a status poll reads the same request ID
+A non-2xx reply of the engine reaches the caller as its sender gave it: the status, the stable code, the checked
+details (`rule`, `error`, `contractError`) and the sender's own text, which says what happened and what the reader
+does next. The client adds words only to a reply without a text, and to a 409 `operation_refused`, which it
+prefixes. It writes no guidance about the request ID. Its submit and status steps establish the outcome of an
+operation, and it reports an outcome that they could not establish as uncertain (exit code 5); the SDK's execution
+then tells the caller to keep the request ID (`execution::reply`).
+
+A 409 `operation_unresolved` or `operation_changed` asks for another read: a status poll reads the same request ID
 again until the wait ends, then returns exit code 5 with the engine's code and message. A 409 `operation_refused` is
 the engine's refusal of a preparation or submission, with the engine's message. After a refused submission the client
-reads the status within the wait, because only the status proves that the engine sent nothing. A 409 without a code,
+reads the status within the wait, because only the status proves that the engine sent nothing. A 5xx reply other than
+`network_unavailable` is a failure of the server itself and states nothing about the operation: after the signature
+was sent, and on a status read, the client reports the outcome as uncertain (exit code 5) and reads nothing again. A
+503 or 504 `network_unavailable` keeps the sender's code and text with the network-unavailable class (exit code 7). A 409 without a code,
 from an engine that does not type its conflicts, is read as `operation_unresolved`.
 
-Server replies are read strictly where they hold signed or bound data: `prepared`, `operation`, `signedOperation`
-and `receipt` of an execute reply, the `runtime.instanceBinding` of a policy, a `config`, an owner `step` and a
-public wallet profile refuse an unknown field. Their top-level reply objects accept `walletKind`, and an execute or
-status reply accepts `paymentLimits`. The reply of the limits route is display data and accepts every other field. A public wallet
-profile accepts a top-level `walletKind` only when it is the kind that its `config` binds.
+Server replies are read strictly where they hold the packets that a key signs or that bind a receipt: `prepared` and
+`signedOperation` of an execute reply, the `runtime.instanceBinding` of a policy, a `config`, an owner `step` and a
+public wallet profile refuse an unknown field. A field that a client cannot read is a field that it cannot check before
+it signs. Their top-level reply objects accept `walletKind`.
+
+An execute or status reply, its `operation` and its `receipt` accept a field that the client does not know, so a client
+that is installed before a server adds a field still reads a confirmed payment. The client does not read such a field. It
+verifies each field that it uses: the receipt's transaction hash, envelope, result and status against the packet that it
+signed, and that the receipt names a ledger. It does not check the ledger number against another source. `VerifiedReceipt` accepts an unknown field in every reader, also in a retained packet of the server. The
+reply of the limits route is display data and accepts every other field. A public wallet profile accepts a top-level
+`walletKind` only when it is the kind that its `config` binds.
 
 Generation sends the owner's wallet kind as the top-level `walletKind` of the request and keeps the top-level
 `walletKind` of the returned policy. A typed refusal such as `wallet_kind_unsupported` keeps its `details`.
@@ -197,9 +213,15 @@ A submit that stops early would leave its outcome unknown, so no caller bound en
 bound and then polls within `wait`. A status answer that reports a released policy wallet operation starts the lapse
 proof on the caller's RPC; that proof keeps its own 30 s call timeouts and is not cut at the deadline. Long steps report through `allowit_core::client::progress`.
 
-A refused owner submission keeps the server `code` in `Error::api_code`. `owner_transaction_expired` and
-`owner_transaction_settled` are certain (exit 4). `owner_transaction_pending`, no answer and an untyped server error
-are uncertain (exit 5). `network_unavailable` with `details.retry = "same_request_id"` is exit 7.
+A refused owner request keeps the server `code` in `Error::api_code`, with the server's status, text and `details`. One
+mapping serves the requests that change state and whose outcome can be unknown: the preparation of an owner transaction
+(a contract wallet's deployment, a funding, a contract wallet's value change), each owner submission and the activation. There a typed refusal such as
+`owner_transaction_expired` or `owner_transaction_settled` is certain (exit 4). `owner_transaction_pending`, no answer
+and a server error are uncertain (exit 5): a typed server error, such as a 503 `sending_unavailable`, keeps the server's
+code and text and says what to keep, and an answer without a code has the rail's own text. `network_unavailable` is
+exit 7 only with `details.retry = "same_request_id"`. The error names no workflow ID; the host holds it. The
+preparation of a Native deployment and of a keypair wallet's value change are plain requests: a refusal has the
+server's code and exit 4.
 
 ## Paid services (x402)
 
@@ -351,6 +373,23 @@ with the rail's own message. `tests/error_catalogue.rs` fails for a code of that
 clients name, or a code of Core that the rail gives, without an entry. The reason codes of the payment protocol that
 the settlement service returns (`invalidReason`, `errorReason`) belong to that protocol and are not in the catalogue.
 
+An address without an account on the ledger has the refusal of its role, and the message of the role says who does
+what next (`rpc::missing_account_code`): `owner_account_unfunded` for the owner's address, which the owner funds;
+`wallet_closed` for the wallet account of a policy, which needs a new wallet when it was closed; `service_not_configured` for the server's
+own sending account, which the server's operator funds or replaces; and `account_not_found` for any other address.
+`rpc::get_owner_account`, `get_wallet_account` and `get_sending_account` read an account in its role, and
+`admin::Deployer` reads the owner's account for a creation and the sending account for an upload or a renewal.
+`provider::failure` gives the client error the code, and `provider::diagnostics` gives it to the server's reply. The
+owner workflow keeps these refusals whole; any other failed account read stays one validation failure.
+
+A Custom policy source that the source gate refuses is `custom_source_rejected`, not `custom_build_failed`: the owner
+drafts the policy again, and another build of the same source cannot pass.
+
+Every error of the policy that `provider::diagnostics` names keeps the code `policy_denied`, which the server counts
+as a denial. Its message names the error and the reader's next step: change the request or the policy for a rule's
+denial, correct a value for `MissingParam` or `InvalidParam`, the owner's review of the limits or the operator's price
+for `Unpriced`, and the owner's review of the policy for any other error.
+
 ## Owner setup
 
 `admin::PolicyConfig::for_policy` builds the `AllowitPolicyConfig` constructor packet of a validated installation, and `constructor_args` emits it. `admin::Deployer` prepares unsigned setup transactions through Stellar RPC simulation:
@@ -378,7 +417,7 @@ SDK callers retain the original packet and own retries. `rpc::vault_redeemable` 
 
 `admin::validate_auth` admits only the exact authorization scope of the host function. `admin::check_assembled` applies the `contract_admin.py` `prepare_xdr` intent checks to an assembled transaction: an unsigned v1 transaction from the source with one host function, where simulation added only authorization, resources and their fee within the ceiling.
 
-A Native wallet is set up by `provider::runtime::owner_client::workflow::configure_native` from a `SetupRequest`, on every network of the rail. The wallet holds one asset. `OwnerClient::native_wallet_asset` reads it from the server's one template of the network (`native/templates?network=<id>`): XLM, or an issued asset whose contract address the template must state. The same answer states the server's signer on that network, at its top level and, when the server states it there, on the template: each must be the key of the configured server authority before anything is signed for the ledger. The setup refuses an answer that states its signer or a field of a template twice, requires the forms of its own network's template only, and leaves the contract-wallet generation its own decoder of the same answer: the wallet takes that key as its server signer. For an issued asset the owner's one transaction adds the account's trustline after the creation and pays the funding of the request in that asset from the owner's account. The XLM that the owner sends is then the reserve of the account and its trustline (3.0 XLM) and the fee float (0.5 XLM). The request ID binds the asset with the rest of its intent, and a setup for another asset takes a new request ID. A signed setup that the store retains keeps its own asset (`retained_setup_asset`), so its resume does not depend on the template of that day. The provider's setup signs and resumes only for the asset that the owner confirmed (`owner::Setup::asset` of Core): XLM without an issuer, or an issued asset by its code and its issuer's G account. It refuses a funded setup that names no asset and a confirmed asset of another form with the caller's other values, and it refuses the template's asset or a retained signed setup's asset that differs with the code `asset_mismatch`, before it signs, sends or settles a transaction of the setup; the sign-in that reads the template is the one signature before the refusal of a template. A setup that moves no amount and whose owner confirmed no asset takes the template's asset. A request names its network by its canonical id; the provider resolves an alias first, and the one setup builder refuses one when a setup is prepared and when a retained setup is read again, so one transaction has one intent digest. Before it opens the journal, asks the owner for a sign-in or asks the server, the provider checks the caller's values (three distinct accounts, the request ID, the fee, the funding, the RPC endpoint and the network that it serves) and that the owner's key store and the configured server authority belong to the network of the request. A retained transaction is a wallet setup when the setup builder makes exactly it from the values that it states (`owner::is_setup_transaction`). The three-operation setup of earlier releases, which configured the owner's own account, stays readable as retained history only: the Rust owner-intent signer refuses it. The browser hand-off of the profile `allowit-stellar-owner-v1` (`npm/stellar/src/owner-handoff.ts`) still builds and verifies that transaction on Testnet, as before. A server without a template of the network stops a new setup before anything is signed for the ledger. The setup resumes a signed request only while the whole retained setup, its fields and its digest as well as its transaction, is still the exact setup of the caller's intent. A retained record that lost its signed transaction and still holds the owner's signature, the mark of its submission or a receipt may be on the ledger: no run reads it as a request that stopped before its signature, so none replaces it with another account. The provider holds the journal while it reads the retained request and while the workflow runs, and not while it signs in, reads the template or asks the server to register the wallet. The issuer's own flags hold for the wallet's asset as for every trustline: with `AUTH_REQUIRED` the new trustline starts unauthorized, so a setup that funds the wallet in that asset fails as a whole and creates no account, and with clawback enabled the issuer can take the asset back from the wallet. On the ledger the agent and the server together reach the payment threshold, so the XLM above the reserve pays the network fees of the wallet's operations; only the owner can close the account, which returns its XLM. The funding of an issued asset is a payment of its own, up to `owner::MAX_ASSET_FUNDING` base units, the ceiling that the browser package also builds and reads. No new setup names an issued asset with the code XLM and none funds one; the unfunded Testnet setup of that shape, which the builder of earlier releases could make, stays readable as retained history.
+A Native wallet is set up by `provider::runtime::owner_client::workflow::configure_native` from a `SetupRequest`, on every network of the rail. The wallet holds one asset. `OwnerClient::native_wallet_asset` reads it from the server's one template of the network (`native/templates?network=<id>`): XLM, or an issued asset whose contract address the template must state. The same answer states the server's signer on that network, at its top level and, when the server states it there, on the template: each must be the key of the configured server authority before anything is signed for the ledger. The setup refuses an answer that states its signer or a field of a template twice, requires the forms of its own network's template only, and leaves the contract-wallet generation its own decoder of the same answer: the wallet takes that key as its server signer. For an issued asset the owner's one transaction adds the account's trustline after the creation and pays the funding of the request in that asset from the owner's account. The XLM that the owner sends is then the reserve of the account and its trustline (3.0 XLM) and the fee float (0.5 XLM). The request ID binds the asset with the rest of its intent, and a setup for another asset takes a new request ID. A signed setup that the store retains keeps its own asset (`retained_setup_asset`), so its resume does not depend on the template of that day. The provider's setup signs and resumes only for the asset that the owner confirmed (`owner::Setup::asset` of Core): XLM without an issuer, or an issued asset by its code and its issuer's G account. Every setup names that asset. The provider refuses a confirmed asset of another form with the caller's other values, and it refuses the template's asset or a retained signed setup's asset that differs with the code `asset_mismatch`, before it signs, sends or settles a transaction of the setup; the sign-in that reads the template is the one signature before the refusal of a template. A request names its network by its canonical id; the provider resolves an alias first, and the one setup builder refuses one when a setup is prepared and when a retained setup is read again, so one transaction has one intent digest. Before it opens the journal, asks the owner for a sign-in or asks the server, the provider checks the caller's values (three distinct accounts, the request ID, the fee, the funding, the RPC endpoint and the network that it serves) and that the owner's key store and the configured server authority belong to the network of the request. A retained transaction is a wallet setup when the setup builder makes exactly it from the values that it states (`owner::is_setup_transaction`). The three-operation setup of earlier releases, which configured the owner's own account, stays readable as retained history only: the Rust owner-intent signer refuses it. The browser hand-off of the profile `allowit-stellar-owner-v1` (`npm/stellar/src/owner-handoff.ts`) still builds and verifies that transaction on Testnet, as before. A server without a template of the network stops a new setup before anything is signed for the ledger. The setup resumes a signed request only while the whole retained setup, its fields and its digest as well as its transaction, is still the exact setup of the caller's intent. A retained record that lost its signed transaction and still holds the owner's signature, the mark of its submission or a receipt may be on the ledger: no run reads it as a request that stopped before its signature, so none replaces it with another account. The provider holds the journal while it reads the retained request and while the workflow runs, and not while it signs in, reads the template or asks the server to register the wallet. The issuer's own flags hold for the wallet's asset as for every trustline: with `AUTH_REQUIRED` the new trustline starts unauthorized, so a setup that funds the wallet in that asset fails as a whole and creates no account, and with clawback enabled the issuer can take the asset back from the wallet. On the ledger the agent and the server together reach the payment threshold, so the XLM above the reserve pays the network fees of the wallet's operations; only the owner can close the account, which returns its XLM. The funding of an issued asset is a payment of its own, up to `owner::MAX_ASSET_FUNDING` base units, the ceiling that the browser package also builds and reads. No new setup names an issued asset with the code XLM and none funds one; the unfunded Testnet setup of that shape, which the builder of earlier releases could make, stays readable as retained history.
 
 The binary `allowit-stellar-admin` (`src/bin/allowit-stellar-admin/`) is the administration command line: native account setup, shutdown and verification from Horizon state, and contract upload, deployment, read and owner or parent administration through Stellar CLI 28.1.0. It uses these checks, prints unsigned XDR and never signs or submits. See [docs/admin.md](../../docs/admin.md).
 

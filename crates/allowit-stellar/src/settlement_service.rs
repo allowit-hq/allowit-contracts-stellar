@@ -517,115 +517,7 @@ impl SettlementProvider for Service {
         limits: &Limits,
     ) -> HostResult<Settled> {
         let rpc = rpc::HttpRpc::new(endpoint).map_err(rail)?;
-        let source = signer.identity().to_owned();
-        let admitted = match admit(&rpc, network, &source, request, limits)? {
-            Ok(admitted) => admitted,
-            Err(Refusal(reason, payer)) => {
-                return Ok(Settled {
-                    reply: settle_reply(network, false, Some(reason), payer.as_deref(), None),
-                    outcome: Outcome::Refused,
-                    authorization: None,
-                    transaction: None,
-                    fee_paid: None,
-                });
-            }
-        };
-        // The service's own transaction: its account is the source, it pays the fee, and the
-        // invocation and the payer's entry are the payload's, unchanged.
-        let account = rpc::get_account(&rpc, &source).map_err(rail)?;
-        let tx = Transaction {
-            source_account: MuxedAccount::Ed25519(Uint256(account_key(&source).map_err(rail)?)),
-            fee: admitted.fee,
-            seq_num: SequenceNumber(
-                account
-                    .sequence
-                    .checked_add(1)
-                    .ok_or_else(|| Error::config("The service account sequence overflowed"))?,
-            ),
-            // The transaction is valid for the seller's timeout and no longer than the entry
-            // that it carries: after the ledger bound the network takes it in no form, so a
-            // hash that the ledger does not know then is never included.
-            cond: Preconditions::V2(PreconditionsV2 {
-                time_bounds: Some(TimeBounds {
-                    min_time: TimePoint(0),
-                    max_time: TimePoint(now().saturating_add(admitted.timeout)),
-                }),
-                ledger_bounds: Some(LedgerBounds {
-                    min_ledger: 0,
-                    max_ledger: last_ledger(&admitted.authorization)?,
-                }),
-                min_seq_num: None,
-                min_seq_age: stellar_xdr::Duration(0),
-                min_seq_ledger_gap: 0,
-                extra_signers: VecM::default(),
-            }),
-            memo: Memo::None,
-            operations: vec![Operation {
-                source_account: None,
-                body: OperationBody::InvokeHostFunction(admitted.operation.clone()),
-            }]
-            .try_into()
-            .map_err(|_| Error::config("The settlement transaction cannot be built"))?,
-            ext: TransactionExt::V1(admitted.resources.clone()),
-        };
-        let hash = transaction_hash(network, &tx).map_err(rail)?;
-        let signature = signer.sign_hash(&hash)?;
-        signing::verify_digest(&source, &hash, &signature).map_err(rail)?;
-        let key = account_key(&source).map_err(rail)?;
-        let envelope = xdr(&TransactionEnvelope::Tx(TransactionV1Envelope {
-            tx,
-            signatures: vec![DecoratedSignature {
-                hint: SignatureHint(key[28..].try_into().expect("four bytes")),
-                signature: Signature(
-                    signature
-                        .try_into()
-                        .map_err(|_| Error::config("Invalid service signature"))?,
-                ),
-            }]
-            .try_into()
-            .map_err(|_| Error::config("The settlement transaction cannot be signed"))?,
-        }))
-        .map_err(rail)?;
-        let authorization = Some(admitted.authorization);
-        let payer = authorization.as_ref().map(|a| a.payer.clone());
-        match rpc::send_transaction(&rpc, network, &envelope).map_err(rail)? {
-            rpc::Broadcast::Submitted => {}
-            rpc::Broadcast::Rejected { .. } | rpc::Broadcast::RetryLater => {
-                // The network did not take the transaction: it refused it, or it asks for a
-                // later attempt. The ledger decides when it shows the hash anyway; else
-                // nothing was submitted, and the caller may settle again.
-                if let Some(settled) = outcome(&rpc, network, authorization.clone(), hash)? {
-                    return Ok(settled);
-                }
-                return Ok(Settled {
-                    reply: settle_reply(
-                        network,
-                        false,
-                        Some("settle_exact_stellar_transaction_submission_failed"),
-                        payer.as_deref(),
-                        None,
-                    ),
-                    outcome: Outcome::Refused,
-                    authorization,
-                    transaction: None,
-                    fee_paid: None,
-                });
-            }
-            rpc::Broadcast::Unknown => {
-                return Ok(pending(network, authorization, hash));
-            }
-        }
-        let deadline = Instant::now() + limits.wait;
-        loop {
-            // A failed read leaves the outcome unknown: the transaction can still settle.
-            if let Ok(Some(settled)) = outcome(&rpc, network, authorization.clone(), hash) {
-                return Ok(settled);
-            }
-            if Instant::now() >= deadline {
-                return Ok(pending(network, authorization, hash));
-            }
-            std::thread::sleep(Duration::from_secs(1));
-        }
+        settle_on(&rpc, network, signer, request, limits)
     }
 
     fn observe(
@@ -702,6 +594,127 @@ fn never_included(
         .expires_height
         .saturating_sub(timeout.div_ceil(LEDGER_SECONDS) + EXPIRY_TOLERANCE);
     Ok(reply["status"] == "NOT_FOUND" && latest > u64::from(last_ledger(a)?) && oldest <= earliest)
+}
+
+/// Settle one admitted payment on `rpc`: the service's own transaction, signed by `signer`, with
+/// the service's sending account as its source. A missing sending account is the operator's to
+/// repair: its refusal has the code `service_not_configured`.
+fn settle_on(
+    rpc: &dyn rpc::Rpc,
+    network: &str,
+    signer: &dyn Signer,
+    request: &Value,
+    limits: &Limits,
+) -> HostResult<Settled> {
+    let source = signer.identity().to_owned();
+    let admitted = match admit(rpc, network, &source, request, limits)? {
+        Ok(admitted) => admitted,
+        Err(Refusal(reason, payer)) => {
+            return Ok(Settled {
+                reply: settle_reply(network, false, Some(reason), payer.as_deref(), None),
+                outcome: Outcome::Refused,
+                authorization: None,
+                transaction: None,
+                fee_paid: None,
+            });
+        }
+    };
+    // The service's own transaction: its account is the source, it pays the fee, and the
+    // invocation and the payer's entry are the payload's, unchanged.
+    let account = rpc::get_sending_account(rpc, &source).map_err(rail)?;
+    let tx = Transaction {
+        source_account: MuxedAccount::Ed25519(Uint256(account_key(&source).map_err(rail)?)),
+        fee: admitted.fee,
+        seq_num: SequenceNumber(
+            account
+                .sequence
+                .checked_add(1)
+                .ok_or_else(|| Error::config("The service account sequence overflowed"))?,
+        ),
+        // The transaction is valid for the seller's timeout and no longer than the entry
+        // that it carries: after the ledger bound the network takes it in no form, so a
+        // hash that the ledger does not know then is never included.
+        cond: Preconditions::V2(PreconditionsV2 {
+            time_bounds: Some(TimeBounds {
+                min_time: TimePoint(0),
+                max_time: TimePoint(now().saturating_add(admitted.timeout)),
+            }),
+            ledger_bounds: Some(LedgerBounds {
+                min_ledger: 0,
+                max_ledger: last_ledger(&admitted.authorization)?,
+            }),
+            min_seq_num: None,
+            min_seq_age: stellar_xdr::Duration(0),
+            min_seq_ledger_gap: 0,
+            extra_signers: VecM::default(),
+        }),
+        memo: Memo::None,
+        operations: vec![Operation {
+            source_account: None,
+            body: OperationBody::InvokeHostFunction(admitted.operation.clone()),
+        }]
+        .try_into()
+        .map_err(|_| Error::config("The settlement transaction cannot be built"))?,
+        ext: TransactionExt::V1(admitted.resources.clone()),
+    };
+    let hash = transaction_hash(network, &tx).map_err(rail)?;
+    let signature = signer.sign_hash(&hash)?;
+    signing::verify_digest(&source, &hash, &signature).map_err(rail)?;
+    let key = account_key(&source).map_err(rail)?;
+    let envelope = xdr(&TransactionEnvelope::Tx(TransactionV1Envelope {
+        tx,
+        signatures: vec![DecoratedSignature {
+            hint: SignatureHint(key[28..].try_into().expect("four bytes")),
+            signature: Signature(
+                signature
+                    .try_into()
+                    .map_err(|_| Error::config("Invalid service signature"))?,
+            ),
+        }]
+        .try_into()
+        .map_err(|_| Error::config("The settlement transaction cannot be signed"))?,
+    }))
+    .map_err(rail)?;
+    let authorization = Some(admitted.authorization);
+    let payer = authorization.as_ref().map(|a| a.payer.clone());
+    match rpc::send_transaction(rpc, network, &envelope).map_err(rail)? {
+        rpc::Broadcast::Submitted => {}
+        rpc::Broadcast::Rejected { .. } | rpc::Broadcast::RetryLater => {
+            // The network did not take the transaction: it refused it, or it asks for a
+            // later attempt. The ledger decides when it shows the hash anyway; else
+            // nothing was submitted, and the caller may settle again.
+            if let Some(settled) = outcome(rpc, network, authorization.clone(), hash)? {
+                return Ok(settled);
+            }
+            return Ok(Settled {
+                reply: settle_reply(
+                    network,
+                    false,
+                    Some("settle_exact_stellar_transaction_submission_failed"),
+                    payer.as_deref(),
+                    None,
+                ),
+                outcome: Outcome::Refused,
+                authorization,
+                transaction: None,
+                fee_paid: None,
+            });
+        }
+        rpc::Broadcast::Unknown => {
+            return Ok(pending(network, authorization, hash));
+        }
+    }
+    let deadline = Instant::now() + limits.wait;
+    loop {
+        // A failed read leaves the outcome unknown: the transaction can still settle.
+        if let Ok(Some(settled)) = outcome(rpc, network, authorization.clone(), hash) {
+            return Ok(settled);
+        }
+        if Instant::now() >= deadline {
+            return Ok(pending(network, authorization, hash));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
 }
 
 #[cfg(test)]
@@ -1015,6 +1028,69 @@ mod tests {
         };
         json!({"transactionData": xdr(&resources).unwrap(), "minResourceFee": resource_fee.to_string(),
             "events": events})
+    }
+    /// A ledger that admits the payment and holds no account for the service's sending account.
+    struct Unfunded(Ledger);
+    impl rpc::Rpc for Unfunded {
+        fn call(&self, method: &str, params: Value) -> Result<Value> {
+            if method == "getLedgerEntries" {
+                return Ok(json!({"latestLedger": self.0.latest, "entries": []}));
+            }
+            self.0.call(method, params)
+        }
+    }
+    /// The service's signer. It counts its signatures.
+    struct ServiceKey(String, Mutex<u32>);
+    impl Signer for ServiceKey {
+        fn identity(&self) -> &str {
+            &self.0
+        }
+        fn sign_hash(&self, digest: &[u8; 32]) -> HostResult<Vec<u8>> {
+            *self.1.lock().unwrap() += 1;
+            Ok(test_support::sign_digest(SERVICE, digest).to_vec())
+        }
+    }
+    /// TASK-1249: the settlement reads the service's own sending account. A missing one is the
+    /// operator's to repair, so the refusal reaches the host with `service_not_configured` and
+    /// the operator's next step, and the service signs and sends nothing.
+    #[test]
+    fn a_settlement_without_the_services_sending_account_is_the_operators_refusal() {
+        let (signed, t) = signed();
+        let request = request(&signed, &t);
+        let head = u64::from(signed.prepared.state.ledger);
+        let event = transfer_event(
+            &asset(&signed),
+            &signed.prepared.config.wallet,
+            &t.recipient,
+            t.amount,
+        );
+        let ledger = Unfunded(Ledger {
+            latest: head,
+            simulated: simulation(vec![event], 100),
+            sent: Mutex::new(0),
+        });
+        let key = ServiceKey(service(), Mutex::new(0));
+        let limits = Limits {
+            max_fee: 50_000,
+            wait: Duration::ZERO,
+        };
+        let error = settle_on(&ledger, NETWORK, &key, &request, &limits)
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(error.api_code.as_deref(), Some("service_not_configured"));
+        assert_eq!(error.message, rpc::SENDING_ACCOUNT_NOT_FOUND);
+        assert!(
+            error
+                .message
+                .contains("The operator of the server funds that account"),
+            "{}",
+            error.message
+        );
+        assert!(error.config);
+        assert_eq!(
+            (*key.1.lock().unwrap(), *ledger.0.sent.lock().unwrap()),
+            (0, 0)
+        );
     }
     fn admitted(
         ledger: &Ledger,
