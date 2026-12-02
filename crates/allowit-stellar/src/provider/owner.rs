@@ -168,6 +168,137 @@ fn deploy_native(
         &request,
     )?)
 }
+/// A Native wallet's asset in Core's terms: an issued asset by its code and issuer, and XLM for
+/// a wallet that holds the network's own asset. The asset lookup answers with it, and the setup
+/// compares it with the asset that the owner confirmed.
+fn wallet_asset(asset: Option<&crate::owner::Trustline>) -> owner::NativeWalletAsset {
+    match asset {
+        Some(asset) => owner::NativeWalletAsset {
+            symbol: asset.code.clone(),
+            issuer: Some(asset.issuer.clone()),
+        },
+        None => owner::NativeWalletAsset {
+            symbol: "XLM".into(),
+            issuer: None,
+        },
+    }
+}
+/// The asset that the owner confirmed for a setup, checked as the caller's own value: XLM
+/// without an issuer, or an issued Stellar asset that a wallet can hold.
+fn confirmed_asset(r: &owner::Setup<'_>) -> Result<()> {
+    let asset = r.asset;
+    let valid = match asset.issuer.as_deref() {
+        None => asset.symbol == "XLM",
+        Some(issuer) => {
+            asset.symbol != "XLM" && crate::asset_from_identity(&asset.symbol, Some(issuer)).is_ok()
+        }
+    };
+    if !valid {
+        return Err(Error::usage(
+            "The confirmed asset is XLM without an issuer, or the code of an issued Stellar asset with its issuer's G account",
+        ));
+    }
+    Ok(())
+}
+/// The setup of [`OwnerProvider::setup`]. `open` opens the runtime of the owner's RPC endpoint
+/// after the checks of the caller's own values.
+pub(crate) fn set_up(
+    cx: &Context<'_>,
+    r: &owner::Setup<'_>,
+    open: &dyn Fn(&str) -> Result<Runtime>,
+) -> Result<serde_json::Value> {
+    if r.server != cx.authority.public_key() {
+        return Err(Error::usage(
+            "Setup server differs from independently configured authority",
+        ));
+    }
+    let funding = r.amount.map(setup_funding).transpose()?;
+    let fee_per_operation = fee(r.fee_per_operation)?;
+    let network = setup_network(cx)?;
+    // The caller's own values are checked first, the confirmed asset, the RPC endpoint and the
+    // network that it serves among them: a setup that must fail asks the owner for no sign-in,
+    // opens no journal and asks the server nothing. The wallet asset is checked after the
+    // server's template names it.
+    confirmed_asset(r)?;
+    let request = |asset| SetupRequest {
+        network: network.into(),
+        owner: cx.signer.address().into(),
+        agent: r.agent.into(),
+        server: r.server.into(),
+        request_id: r.request_id.into(),
+        fee_per_operation,
+        asset,
+        funding,
+    };
+    request(None).validate_caller_values()?;
+    let runtime = open(cx.rpc_url)?;
+    workflow::network(runtime.rpc(), network)?;
+    // The server's template of the network names the asset that the wallet holds. It is
+    // read before anything is signed for the ledger, so a server that offers no wallet on
+    // this network stops the setup before an account exists. A request that the store
+    // retains keeps its own asset: its resume does not depend on the template of today.
+    // Such a resume asks the server nothing before its retained bytes are settled on the
+    // ledger, as before: the owner's session starts at the registration.
+    // The journal is open for the read of the retained request only: the sign-in and the
+    // template request hold no lock, so a slow server holds up no payment and no recovery
+    // of the same journal. The workflow opens the journal again and checks the request
+    // identity, the asset included, against whatever the journal retains by then.
+    // The setup signs and resumes only for the asset that the owner confirmed. The asset of
+    // the request is compared here, once: the request identity and the validation of the
+    // setup transaction bind every later step of the run to that asset. A retained signed
+    // setup of another asset is neither sent nor settled by this run, and the template of
+    // another asset leaves nothing retained and no transaction signed.
+    let retained = workflow::retained_setup_asset(&(cx.store)()?, r.request_id)?;
+    let (asset, session) = match retained {
+        Some(asset) => {
+            r.check_asset(owner::SetupAsset::Signed(&wallet_asset(asset.as_ref())))?;
+            (asset, None)
+        }
+        None => {
+            let client = client(cx)?;
+            let asset = client.native_wallet_asset(network, (cx.clock)()?)?;
+            r.check_asset(owner::SetupAsset::Template(&wallet_asset(asset.as_ref())))?;
+            (asset, Some(client))
+        }
+    };
+    let request = request(asset);
+    request.validate()?;
+    let store = (cx.store)()?;
+    let mut configured = workflow::configure_native(
+        &runtime,
+        &store,
+        &request,
+        &super::OwnerSignerRef(cx.signer),
+        cx.clock,
+    )?;
+    // The registration reads and writes no journal, so the journal's lock is released
+    // before the server is asked: a slow registration holds up no payment and no recovery
+    // of the same journal.
+    drop(store);
+    // The ledger now holds the wallet. The server registers it from the ledger, so no
+    // server configuration names it. A refusal leaves the wallet set up: the same request
+    // ID asks again and signs nothing.
+    let registration = session
+        .map_or_else(|| client(cx), Ok)
+        .and_then(|client| {
+            client.register_native(&configured["configuration"], None, (cx.clock)()?)
+        })
+        .map_err(|error| {
+            let mut refused = Error::api(
+                error.status.unwrap_or(409),
+                format!(
+                    "The wallet account {} is set up on the ledger, but the server did not register it: {}. Run the same setup again.",
+                    configured["wallet"].as_str().unwrap_or_default(),
+                    error.message
+                ),
+            );
+            refused.api_code = error.api_code;
+            refused
+        })?;
+    configured["registered"] = registration["registered"].clone();
+    configured["walletKind"] = serde_json::json!("native");
+    Ok(configured)
+}
 impl OwnerProvider for Owner {
     fn deploy(&self, cx: &Context<'_>, r: owner::Deploy<'_>) -> Result<serde_json::Value> {
         let policy: GeneratedPolicy = decode(r.draft)?;
@@ -281,99 +412,10 @@ impl OwnerProvider for Owner {
         super::runtime::owner::check_roles(&[cx.signer.address(), cx.authority.public_key()])?;
         let asset = client(cx)?.native_wallet_asset(network, (cx.clock)()?)?;
         super::runtime::owner::check_wallet_asset(asset.as_ref())?;
-        Ok(match asset {
-            Some(asset) => owner::NativeWalletAsset {
-                symbol: asset.code,
-                issuer: Some(asset.issuer),
-            },
-            None => owner::NativeWalletAsset {
-                symbol: "XLM".into(),
-                issuer: None,
-            },
-        })
+        Ok(wallet_asset(asset.as_ref()))
     }
     fn setup(&self, cx: &Context<'_>, r: owner::Setup<'_>) -> Result<serde_json::Value> {
-        if r.server != cx.authority.public_key() {
-            return Err(Error::usage(
-                "Setup server differs from independently configured authority",
-            ));
-        }
-        let funding = r.amount.map(setup_funding).transpose()?;
-        let fee_per_operation = fee(r.fee_per_operation)?;
-        let network = setup_network(cx)?;
-        // The caller's own values are checked first, the RPC endpoint and the network that it
-        // serves among them: a setup that must fail asks the owner for no sign-in, opens no
-        // journal and asks the server nothing. The wallet asset is checked after the server's
-        // template names it.
-        let request = |asset| SetupRequest {
-            network: network.into(),
-            owner: cx.signer.address().into(),
-            agent: r.agent.into(),
-            server: r.server.into(),
-            request_id: r.request_id.into(),
-            fee_per_operation,
-            asset,
-            funding,
-        };
-        request(None).validate_caller_values()?;
-        let runtime = runtime(cx.rpc_url)?;
-        workflow::network(runtime.rpc(), network)?;
-        // The server's template of the network names the asset that the wallet holds. It is
-        // read before anything is signed for the ledger, so a server that offers no wallet on
-        // this network stops the setup before an account exists. A request that the store
-        // retains keeps its own asset: its resume does not depend on the template of today.
-        // Such a resume asks the server nothing before its retained bytes are settled on the
-        // ledger, as before: the owner's session starts at the registration.
-        // The journal is open for the read of the retained request only: the sign-in and the
-        // template request hold no lock, so a slow server holds up no payment and no recovery
-        // of the same journal. The workflow opens the journal again and checks the request
-        // identity, the asset included, against whatever the journal retains by then.
-        let retained = workflow::retained_setup_asset(&(cx.store)()?, r.request_id)?;
-        let (asset, session) = match retained {
-            Some(asset) => (asset, None),
-            None => {
-                let client = client(cx)?;
-                let asset = client.native_wallet_asset(network, (cx.clock)()?)?;
-                (asset, Some(client))
-            }
-        };
-        let request = request(asset);
-        request.validate()?;
-        let store = (cx.store)()?;
-        let mut configured = workflow::configure_native(
-            &runtime,
-            &store,
-            &request,
-            &super::OwnerSignerRef(cx.signer),
-            cx.clock,
-        )?;
-        // The registration reads and writes no journal, so the journal's lock is released
-        // before the server is asked: a slow registration holds up no payment and no recovery
-        // of the same journal.
-        drop(store);
-        // The ledger now holds the wallet. The server registers it from the ledger, so no
-        // server configuration names it. A refusal leaves the wallet set up: the same request
-        // ID asks again and signs nothing.
-        let registration = session
-            .map_or_else(|| client(cx), Ok)
-            .and_then(|client| {
-                client.register_native(&configured["configuration"], None, (cx.clock)()?)
-            })
-            .map_err(|error| {
-                let mut refused = Error::api(
-                    error.status.unwrap_or(409),
-                    format!(
-                        "The wallet account {} is set up on the ledger, but the server did not register it: {}. Run the same setup again.",
-                        configured["wallet"].as_str().unwrap_or_default(),
-                        error.message
-                    ),
-                );
-                refused.api_code = error.api_code;
-                refused
-            })?;
-        configured["registered"] = registration["registered"].clone();
-        configured["walletKind"] = serde_json::json!("native");
-        Ok(configured)
+        set_up(cx, &r, &runtime)
     }
     fn status(
         &self,
@@ -626,10 +668,11 @@ mod storage_boundary_tests {
         let server = crate::account_for_seed(&[13; 32]);
         // `selected` is the network of the call, `keys` the network of the owner's key store
         // and `service` the network of the configured server authority.
-        let setup = |[selected, keys, service]: [&'static str; 3],
-                     agent: &str,
-                     request_id: &str,
-                     amount: Option<&str>| {
+        let setup_of = |[selected, keys, service]: [&'static str; 3],
+                        agent: &str,
+                        request_id: &str,
+                        amount: Option<&str>,
+                        asset: &owner::NativeWalletAsset| {
             let authority = crate::host::config::ServerAuthority::validated(
                 service,
                 "http://localhost:3000",
@@ -656,10 +699,19 @@ mod storage_boundary_tests {
                         request_id,
                         fee_per_operation: "100",
                         amount,
+                        asset,
                     },
                 )
                 .unwrap_err()
                 .message
+        };
+        // The owner confirmed XLM, the asset of a wallet of the network's own asset.
+        let xlm = owner::NativeWalletAsset {
+            symbol: "XLM".into(),
+            issuer: None,
+        };
+        let setup = |networks, agent: &str, request_id: &str, amount: Option<&str>| {
+            setup_of(networks, agent, request_id, amount, &xlm)
         };
         let id = "setup-invalid-001";
         for (selected, canonical) in [
@@ -707,6 +759,24 @@ mod storage_boundary_tests {
                     setup(same, agent, request_id, amount),
                     message,
                     "{selected}"
+                );
+            }
+            // A confirmed asset that is no Stellar asset names nothing.
+            for (symbol, issuer) in [
+                ("USDC", None),
+                ("XLM", Some(owner.as_str())),
+                ("USDC", Some("GISSUER")),
+                ("US DC", Some(owner.as_str())),
+                ("", Some(owner.as_str())),
+            ] {
+                let asset = owner::NativeWalletAsset {
+                    symbol: symbol.into(),
+                    issuer: issuer.map(Into::into),
+                };
+                assert_eq!(
+                    setup_of(same, &agent, id, Some("20"), &asset),
+                    "The confirmed asset is XLM without an issuer, or the code of an issued Stellar asset with its issuer's G account",
+                    "{selected}: {symbol} {issuer:?}"
                 );
             }
             // A valid request of this network with a key store or a server authority of the
@@ -809,6 +879,10 @@ mod storage_boundary_tests {
                     request_id: "setup-network-001",
                     fee_per_operation: "100",
                     amount: None,
+                    asset: &owner::NativeWalletAsset {
+                        symbol: "XLM".into(),
+                        issuer: None,
+                    },
                 },
             )
             .unwrap_err();
