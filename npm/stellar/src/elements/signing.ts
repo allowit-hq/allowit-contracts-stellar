@@ -187,6 +187,9 @@ export function ownerSignElement() {
           sign.disabled = true; status.textContent = 'Waiting for the wallet…';
           try {
             if (step.expiresAt <= Date.now() / 1000) throw refusal('wallet_signing_failed', 'This approval expired before it was signed. Prepare it again.');
+            // A host states an intent only with a request that signs a transaction. A message approval under such a
+            // request is another step than the owner asked for, whatever its message names.
+            if (data.intent !== undefined) throw refusal('owner_step_differs', 'The step asks you to approve a policy with a signed message. You asked for a step that signs a transaction. This step was not signed.');
             const {connectWallet, signWalletMessage} = await import('./wallet.js');
             const owner = typeof data.owner === 'string' && strkey(data.owner) ? data.owner : await connectWallet(id);
             const signedPayload = await signWalletMessage(message, owner, id);

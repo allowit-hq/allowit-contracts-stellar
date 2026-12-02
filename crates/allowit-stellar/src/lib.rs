@@ -1079,6 +1079,8 @@ pub const NATIVE_MAX_FEE_STROOPS: u32 = 1_000_000;
 pub const POLICY_WALLET_MAX_FEE_STROOPS: u32 = 10_000_000;
 /// The fee ceiling of the creation of a policy wallet and of a renewal of its lifetime, in
 /// stroops (200 XLM): the simulated resource fee of a creation, with its rent, is within it.
+/// The server prepares a renewal within the installed fee budget, and the browser's check of
+/// an owner step admits a renewal only within the ceiling of one wallet operation.
 pub const DEPLOYMENT_MAX_FEE_STROOPS: u32 = 2_000_000_000;
 /// The highest installed fee ceiling of a custody route.
 pub fn max_fee_ceiling(route: &WalletRoute) -> u32 {

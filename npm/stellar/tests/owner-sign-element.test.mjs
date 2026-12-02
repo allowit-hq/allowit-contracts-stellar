@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import test from 'node:test';
-import {Keypair, Networks, TransactionBuilder} from '@stellar/stellar-sdk/base';
+import {Asset, Keypair, Networks, TransactionBuilder} from '@stellar/stellar-sdk/base';
 
 // The owner-sign element itself, with the least of a document that it needs and a wallet that counts what it is asked
 // to sign. The steps are those of the verifier's fixture (crates/allowit-stellar/src/browser_owner.rs).
@@ -36,7 +37,7 @@ const all = nodes => nodes.flatMap(node => [node, ...all(node.children ?? [])]);
  * Mounts the element with `data`, presses "Sign in wallet" and waits for its answer: the event that it emits, how
  * often the wallet was asked to sign, and the status line.
  */
-async function press(t, entry, data) {
+async function press(t, entry, data, label = 'Sign in wallet') {
   // The fixture holds what the public ledger history answers for the reads of the case.
   const replies = Object.fromEntries(Object.entries(entry.reads).map(([url, body]) => [url, () => json(body)]));
   t.mock.method(globalThis, 'fetch', async url => {
@@ -46,7 +47,7 @@ async function press(t, entry, data) {
   const {ownerSignElement} = await import('../dist/elements/signing.js');
   const element = new (ownerSignElement())();
   element.data = data;
-  const sign = all(element.children).find(node => node.tag === 'button' && node.textContent === 'Sign in wallet');
+  const sign = all(element.children).find(node => node.tag === 'button' && node.textContent === label);
   assert.ok(sign, 'the element shows its sign button');
   const before = signed.length;
   const answer = await new Promise(resolve => {
@@ -110,4 +111,26 @@ test('the wallet never opens for a transaction step when the page names no reque
     assert.equal(answer.type, 'allowit-error', entry.name);
     assert.match(answer.detail.message, /did not say what you asked for with this step.+This step was not signed\.$/, entry.name);
   }
+});
+
+test('a message approval that arrives with a request for a transaction is not signed: the wallet never opens', async t => {
+  t.mock.method(Date, 'now', () => now * 1000);
+  const {approvalStep, policyApproval} = await import('../dist/native-wallet.js');
+  // A well-formed approval of a policy on a wallet account, with values that the owner did not review.
+  const sha = text => createHash('sha256').update(text).digest('hex'), wallet = key(accounts.wallet).publicKey(), source = 'use allowit::prelude::*;\n';
+  const params = {payment_limit: {Int: '999'}};
+  const payload = {asset: Asset.native().contractId(Networks.TESTNET), assetIssuer: null, assetSymbol: 'XLM', irHash: '', language: 'allowit-portable-v1',
+    maxFeeStroops: 100000, moduleDigest: '00', network, params, paramsHash: sha(JSON.stringify(params)), policyId: 'policy-1',
+    policyInstance: sha(`allowit-stellar-native-wallet-v1:${network}:${wallet}`), revision: 2, route: 'native', rules: ['payment_limit'], source, sourceHash: sha(source),
+    tier: 'standard', version: 1, wallet};
+  const message = `AllowIt Native policy approval v1\n${JSON.stringify(Object.fromEntries(Object.keys(payload).sort().map(name => [name, payload[name]])))}`;
+  assert.ok(policyApproval(message, network), 'the message is a policy approval of this network');
+  const step = approvalStep(message, now * 1000);
+  // A service answers a deployment with this step, and the workflow states the owner's request, the creation.
+  const creation = honest.find(e => e.name === 'standard create_wallet');
+  const answer = await press(t, creation, {network, owner: owner.publicKey(), step, intent: creation.intent}, 'Sign the approval');
+  assert.equal(answer.type, 'allowit-error');
+  assert.equal(answer.detail.code, 'owner_step_differs');
+  assert.match(answer.detail.message, /approve a policy with a signed message\. You asked for a step that signs a transaction\. This step was not signed\.$/);
+  assert.equal(answer.asked, 0);
 });
