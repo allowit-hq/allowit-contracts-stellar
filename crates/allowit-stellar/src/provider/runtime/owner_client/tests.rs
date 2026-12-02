@@ -734,7 +734,7 @@ fn a_resumed_setup_of_another_asset_than_the_owner_confirmed_is_refused_and_send
                 request_id: id,
                 fee_per_operation: "100",
                 amount: Some("20"),
-                asset: Some(asset),
+                asset,
             },
             &|_| Ok(Runtime::from_rpc(chain.clone())),
         )
@@ -774,7 +774,7 @@ fn a_setup_signs_no_transaction_when_the_template_asset_differs_from_the_confirm
     // One run against a server whose template of Testnet is in `template`, with `asset`
     // confirmed: the outcome, the owner's signatures, the sends and whether a request is kept.
     let run = |template: &crate::host::owner::NativeWalletAsset,
-               asset: Option<&crate::host::owner::NativeWalletAsset>,
+               asset: &crate::host::owner::NativeWalletAsset,
                amount: Option<&str>| {
         let mut plan = wire::Plan::new(&c.owner);
         let identity =
@@ -832,7 +832,7 @@ fn a_setup_signs_no_transaction_when_the_template_asset_differs_from_the_confirm
     };
     for (template, asset) in [(&usdc, &xlm), (&xlm, &usdc), (&usdc, &other_issuer)] {
         for amount in [Some("20"), None] {
-            let (outcome, signatures, sent, kept, registered) = run(template, Some(asset), amount);
+            let (outcome, signatures, sent, kept, registered) = run(template, asset, amount);
             let refused = outcome.unwrap_err();
             assert_eq!(
                 refused.api_code.as_deref(),
@@ -853,14 +853,14 @@ fn a_setup_signs_no_transaction_when_the_template_asset_differs_from_the_confirm
     }
     // The confirmed asset is the template's: the sign-in and the one setup transaction.
     for (asset, symbol) in [(&usdc, "USDC"), (&xlm, "XLM")] {
-        let (outcome, signatures, sent, kept, registered) = run(asset, Some(asset), Some("20"));
+        let (outcome, signatures, sent, kept, registered) = run(asset, asset, Some("20"));
         let outcome = outcome.map_err(|e| e.message).unwrap();
         assert_eq!(outcome["configuration"]["assetSymbol"], symbol);
         assert_eq!(outcome["registered"], true);
         assert_eq!((signatures, sent, kept, registered), (2, 1, true, 1));
     }
-    // A setup that moves no amount and whose owner confirmed no asset takes the template's.
-    let (outcome, signatures, sent, ..) = run(&usdc, None, None);
+    // A setup that moves no amount is set up in the confirmed asset of the template too.
+    let (outcome, signatures, sent, ..) = run(&usdc, &usdc, None);
     assert_eq!(
         outcome.map_err(|e| e.message).unwrap()["configuration"]["assetSymbol"],
         "USDC"
