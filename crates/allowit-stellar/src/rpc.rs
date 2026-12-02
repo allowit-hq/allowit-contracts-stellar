@@ -1250,8 +1250,13 @@ fn validate_response_identity(v: &Value, expected_hash: &[u8; 32]) -> Result<()>
     Ok(())
 }
 /// A chain result bound to the requested network and exact transaction bytes.
+///
+/// A reader accepts a field that it does not know: a later rail adds a field, as `settles` and
+/// `closedAt` were added, and a client or a server built before it still reads the receipt. No
+/// field of a receipt is authority by its presence. A reader verifies each field that it uses
+/// ([`validate_receipt`], [`validate_own_receipt`]) and uses no other.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct VerifiedReceipt {
     pub transaction_hash: [u8; 32],
     pub status: OperationStatus,
