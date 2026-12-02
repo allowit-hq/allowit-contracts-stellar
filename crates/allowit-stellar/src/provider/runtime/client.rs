@@ -460,6 +460,14 @@ fn unresolved(error: &Error) -> bool {
             .as_deref()
             .is_none_or(|code| matches!(code, OPERATION_UNRESOLVED | OPERATION_CHANGED))
 }
+/// Whether `error` is a failure of the server itself: a 5xx reply other than
+/// `network_unavailable`, which names its own retry. Such a reply states nothing about the
+/// operation. After the signature was sent, and on a status read, the outcome is then not
+/// established: this client reports it as uncertain, and the SDK tells the caller what to do.
+fn server_failed(error: &Error) -> bool {
+    error.status.is_some_and(|status| status >= 500)
+        && error.code != crate::provider::NETWORK_UNAVAILABLE
+}
 /// Whether `error` is the engine's refusal of a preparation or submission: a 409
 /// `operation_refused`.
 fn engine_refused(error: &Error) -> bool {
@@ -508,10 +516,10 @@ struct RefusalDetails {
 /// uses the policy-denial exit code. Only a reply without a text gets words of this client: the
 /// rule and the error of a denial, or the contract error of a rejection, from the details.
 ///
-/// This function decides nothing about the operation. Whether a reply is a definite refusal or
-/// leaves an operation unresolved depends on the call that it answers and on what this client
-/// has signed: the SDK's execution decides that, from this error and the retained operation
-/// ([`Retained::signed`]), and tells the caller what to do with the request ID.
+/// This function decides nothing about the operation and writes no guidance about the request
+/// ID. The submit and status steps of this client establish an outcome, and they report one
+/// that they could not establish as uncertain; the SDK's execution then tells the caller what to
+/// do with the request ID.
 fn refusal(status: u16, body: &[u8]) -> Error {
     let refusal = serde_json::from_slice::<Refusal>(body).unwrap_or_default();
     // The engine got no answer from the rail network. The request ID stays valid for a retry.
@@ -1174,8 +1182,9 @@ pub fn exec_paid(
         Ok(response) => response,
         // The engine received the signature and did not resolve the operation in this call, so
         // only the status of the same request ID can tell what happened to it. That also holds
-        // for a refused submission: the status proves that the engine sent nothing.
-        Err(error) if unresolved(&error) || engine_refused(&error) => {
+        // for a refused submission, where the status proves that the engine sent nothing, and
+        // for a failure of the server itself, which states nothing about the operation.
+        Err(error) if unresolved(&error) || engine_refused(&error) || server_failed(&error) => {
             if wait.is_zero() {
                 return Err(uncertain(error));
             }
@@ -1308,6 +1317,8 @@ fn poll_reads(
                 open = Some(error);
                 continue;
             }
+            // A failed read establishes nothing about the operation.
+            Err(error) if server_failed(&error) => return Err(uncertain(error)),
             Err(error) => return Err(error),
         };
         open = None;
@@ -2920,7 +2931,14 @@ mod native_revalidation_tests {
                 4,
                 Some("operation_expired"),
             ),
-            (refused(500, json!({"error":"Internal error."})), 4, None),
+            // Sol round on a784ad7: a failure of the server itself states nothing about the
+            // operation, so a status read that ends in one leaves the outcome uncertain.
+            (refused(500, json!({"error":"Internal error."})), 5, None),
+            (
+                refused(503, json!({"code":"sending_unavailable","error":"Held."})),
+                5,
+                Some("sending_unavailable"),
+            ),
             (uncertain, 5, None),
         ] {
             let (outcome, reads, saves) = scripted_poll(Duration::from_secs(30), vec![script]);

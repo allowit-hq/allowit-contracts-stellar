@@ -176,14 +176,17 @@ and a wallet without a retained operation has no report.
 
 A non-2xx reply of the engine reaches the caller as its sender gave it: the status, the stable code, the checked
 details (`rule`, `error`, `contractError`) and the sender's own text, which says what happened and what the reader
-does next. The client adds words only to a reply without a text. It does not decide whether a reply is a definite
-refusal or leaves an operation unresolved: that depends on the call that the reply answers and on what the client has
-signed, and the SDK's execution decides it from the error and from `Retained::signed` of the journal.
+does next. The client adds words only to a reply without a text, and to a 409 `operation_refused`, which it
+prefixes. It writes no guidance about the request ID. Its submit and status steps establish the outcome of an
+operation, and it reports an outcome that they could not establish as uncertain (exit code 5); the SDK's execution
+then tells the caller to keep the request ID (`execution::reply`).
 
 A 409 `operation_unresolved` or `operation_changed` asks for another read: a status poll reads the same request ID
 again until the wait ends, then returns exit code 5 with the engine's code and message. A 409 `operation_refused` is
 the engine's refusal of a preparation or submission, with the engine's message. After a refused submission the client
-reads the status within the wait, because only the status proves that the engine sent nothing. A 409 without a code,
+reads the status within the wait, because only the status proves that the engine sent nothing. A 5xx reply other than
+`network_unavailable` is a failure of the server itself and states nothing about the operation: after the signature
+was sent the client reads the status in the same way, and a status read that ends in one is exit code 5. A 409 without a code,
 from an engine that does not type its conflicts, is read as `operation_unresolved`.
 
 Server replies are read strictly where they hold the packets that a key signs or that bind a receipt: `prepared` and
