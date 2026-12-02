@@ -547,7 +547,7 @@ pub const UNSIGNABLE_CEILING: &str = "fee_ceiling_unsignable";
 pub use crate::host::runtime::SendingAccounts;
 /// The fee that the signed transaction envelope `xdr` declares, in stroops: the most that the
 /// ledger charges its source.
-fn declared_fee(xdr: &str) -> Result<u32> {
+pub(crate) fn declared_fee(xdr: &str) -> Result<u32> {
     match checked(native::read::<stellar_xdr::TransactionEnvelope>(xdr))? {
         stellar_xdr::TransactionEnvelope::Tx(envelope) => Ok(envelope.tx.fee),
         _ => Err(Error::config(
@@ -945,8 +945,8 @@ impl Provider {
         })?;
         sender.account()
     }
-    #[cfg(test)]
-    pub fn from_rpc(network: &str, rpc: std::sync::Arc<dyn rpc::Rpc>) -> Self {
+    /// The provider over an RPC endpoint of this crate, for the owner's own client.
+    pub(crate) fn from_rpc(network: &str, rpc: std::sync::Arc<dyn rpc::Rpc>) -> Self {
         Self::from_rpc_inner(network, rpc)
     }
     pub fn with_transport(network: &str, transport: std::sync::Arc<dyn Transport>) -> Result<Self> {
@@ -2721,6 +2721,26 @@ impl PacketProvider for Packets {
     }
 }
 
+/// The installation of the wallet of `c` for an owner step that the owner's own client prepares
+/// and sends: the configuration of the owner's document, under the policy `policy_id`. It
+/// carries no export and no server authority, which an owner step does not read.
+pub(crate) fn owner_installation(c: &WalletConfig, policy_id: &str) -> Result<Installation> {
+    Ok(Installation {
+        description: description(c, policy_id)?,
+        config: serde_json::value::to_raw_value(c)
+            .map_err(|_| Error::config("Cannot encode the installation"))?,
+        export: None,
+        authority: None,
+    })
+}
+/// The unsigned transaction of the owner packet `p`, checked as every retained owner packet.
+pub(crate) fn owner_transaction(p: &OwnerPacket) -> Result<native::owner_intent::OwnerTransaction> {
+    decode_packet(&p.0)
+}
+/// The owner packet of the unsigned transaction `tx`, as `prepare_owner` returns it.
+pub(crate) fn owner_packet(tx: &native::owner_intent::OwnerTransaction) -> Result<OwnerPacket> {
+    Ok(OwnerPacket(packet(&tx.network, tx)?))
+}
 #[cfg(test)]
 fn installation(config: &crate::host::runtime::owner::Configuration) -> Installation {
     Installation {

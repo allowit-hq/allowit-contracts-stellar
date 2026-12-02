@@ -467,6 +467,34 @@ impl OwnerProvider for Owner {
             limit,
         )?)
     }
+    /// One owner step on the installed wallet without the server: see
+    /// [`workflow::wallet_step`]. The owner's document, the owner's key and the configured
+    /// server key are checked against each other first, as for every owner command; no sign-in
+    /// and no other request reaches the server.
+    fn wallet_step(&self, cx: &Context<'_>, r: owner::WalletStep<'_>) -> Result<serde_json::Value> {
+        let p = selected(r.document)?;
+        check(cx, &p)?;
+        let action = workflow::StepAction::of(r.action)?;
+        let limit = fee(r.fee_limit)?;
+        let rpc = std::sync::Arc::new(
+            crate::rpc::HttpRpc::new(cx.rpc_url)
+                .map_err(|_| Error::config("Invalid owner RPC endpoint"))?,
+        );
+        let store = (cx.store)()?;
+        emit(workflow::wallet_step(
+            workflow::StepCapabilities {
+                store: &store,
+                rpc,
+                signer: &super::OwnerSignerRef(cx.signer),
+                clock: cx.clock,
+                poll: super::runtime::Poll::default(),
+            },
+            &p,
+            r.request_id,
+            action,
+            limit,
+        )?)
+    }
     /// Read the wallet through the owner's RPC and compare it with the owner's document. No
     /// server call and no signature: the result does not depend on the backend.
     fn verify(&self, cx: &Context<'_>, document: &[u8]) -> Result<owner::Verification> {

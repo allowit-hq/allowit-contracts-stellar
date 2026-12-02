@@ -40,7 +40,7 @@ type Verifier = {
 };
 
 const inputLimit = 512 * 1024;
-const verifierHash = 'd246cab0d28c84d51723a8240ea75f04f842d53f2e60b77c95b70c661cf1c5c7';
+const verifierHash = 'd87ee952139fd2b79dac7eed554334add14ec08ee75a807c1f7e72526cf2dd60';
 let verifier: Promise<Verifier> | undefined;
 
 async function loadVerifier(): Promise<Verifier> {

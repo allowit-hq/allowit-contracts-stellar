@@ -508,6 +508,24 @@ draft and check that the reply is the next revision of the same draft on the sam
 `OwnerProvider::paired_export` returns what the server evaluates (the complete source, its rules and evidence
 functions, every param) and what the wallet kind enforces.
 
+`OwnerProvider::wallet_step` runs one owner step on an installed wallet without the server: pause, resume, a return
+of funds (a stated amount, or every spendable amount) or the close of a wallet account. The owner's client builds
+the step from the owner's document and the owner's RPC endpoint with the builders of
+`RuntimeProvider::prepare_owner`, the owner's key signs the transaction's hash, and the client sends the
+transaction and reads its receipt on that endpoint. It asks the server nothing and signs in to nothing, so the
+owner stops the agent and takes the funds back while the server does not answer. A step whose result the ledger
+already shows signs nothing. The declared fee of each transaction is at most the caller's fee limit. A return of
+everything from a policy wallet of another asset than XLM is two transactions: the asset, then the XLM that the
+wallet holds for its gas. A policy wallet does not close.
+
+The step keeps its record under its request ID in the caller's store, as every owner workflow, and
+`OwnerProvider::status` reads its receipts. Only a signed transaction is kept: a run that stopped before the
+signature builds the step again from the ledger. A run sends the kept bytes again and signs no other transaction
+while they can apply. It drops them when the network rejected them and no earlier send exists, or when they are
+past their time bound and either never left the client or the network proves that they never applied
+(`rpc::owner_transaction_lapsed`). A transaction that the ledger included and failed is the refusal
+`owner_transaction_failed`, with its receipt kept.
+
 `recover` moves the full balance observed at preparation. An agent payment that settles first makes it fail with `InsufficientFunds`. Pause automation with `set_pause` before a recovery.
 
 `RuntimeProvider::prepare_owner` reads `OwnerAction::Recover` by its fields. With an amount it moves that amount to the recipient, or to the owner. With no amount and no recipient it moves everything to the owner: a policy wallet keeps its contract, and a keypair wallet closes, because its account merges into the owner's account and the reserve returns. With no amount and a recipient, a keypair wallet returns every spendable unit and stays: for XLM that is the balance above the reserve of the entries that the account holds and of the agent signer that a paused wallet lacks, so the owner can restore that signer; for an issued asset it is the balance of the trustline. Units that an open offer of the account holds stay. A wallet that holds nothing to return refuses the preparation, and `RuntimeProvider::problem` reports the refusal with the code `nothing_to_return`, for a keypair wallet and for a policy wallet. A host that returns the funds as one step of a larger owner action reads that code as a step that the ledger already shows.
