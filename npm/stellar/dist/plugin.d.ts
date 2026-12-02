@@ -80,6 +80,12 @@ declare const plugin: Readonly<{
      * expired step, the Native wallet's setup and the owner's approval. The SDK holds the workflows and their journal.
      */
     ownerChain: import("@allowit/core").OwnerChain;
+    /**
+     * The `owner-sign` element of this rail compares every transaction step with the owner's intent (`data.intent`)
+     * before the wallet opens, and signs no transaction step without it. A host offers the owner steps of a rail only
+     * when its registry entry states this.
+     */
+    ownerSignComparesIntent: true;
     test: Readonly<{
         network: "stellar:testnet";
         skips: Readonly<Partial<Record<Feature, string>>>;

@@ -126,6 +126,12 @@ const plugin = Object.freeze({
    * expired step, the Native wallet's setup and the owner's approval. The SDK holds the workflows and their journal.
    */
   ownerChain,
+  /**
+   * The `owner-sign` element of this rail compares every transaction step with the owner's intent (`data.intent`)
+   * before the wallet opens, and signs no transaction step without it. A host offers the owner steps of a rail only
+   * when its registry entry states this.
+   */
+  ownerSignComparesIntent: true as const,
   test: Object.freeze({
     network: TESTNET,
     skips: Object.freeze({swap: 'Stellar has no swap venue in the minimal path'} as Partial<Record<Feature, string>>),

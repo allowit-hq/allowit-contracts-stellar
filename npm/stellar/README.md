@@ -61,7 +61,9 @@ signed step whose result is unknown and their typed errors. `ownerChain` supplie
 Before the wallet opens, `owner-sign` compares every transaction step with `data.intent` (`ownerStepCheck` in
 `src/elements/signing.ts`). A step that differs is not signed: the element shows a text that says what the step does
 and what the owner asked for, and emits `allowit-error` with the code `owner_step_differs`. When the network cannot be
-read, the code is `network_unavailable`, and the owner tries again. No step is signed without the check.
+read, the code is `network_unavailable`, and the owner tries again. No step is signed without the check. The plugin
+states this to hosts as `ownerSignComparesIntent`: a host offers the owner steps of a rail only when its registry entry
+states it.
 
 - The setup of a wallet account (`set_up_wallet`) is compared with the setup builder of this package: the owner, the
   agent's key, the asset and the amount. A request that names no agent key is refused, and the bytes are valid until
