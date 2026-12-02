@@ -59,6 +59,9 @@ pub struct Plan {
     pub redirect_verify: Option<String>,
     pub owner_prepare: Option<Value>,
     pub owner_next_prepare: Option<Value>,
+    /// A status and body that the preparation routes answer instead of a step, one for each of
+    /// their first calls in order. A later call gets the prepared step.
+    pub prepare_refusals: Vec<(u16, Value)>,
     pub lose_owner_reply: bool,
     pub approval: Option<Value>,
     pub activation: Option<Value>,
@@ -111,6 +114,7 @@ impl Plan {
             redirect_verify: None,
             owner_prepare: None,
             owner_next_prepare: None,
+            prepare_refusals: Vec::new(),
             lose_owner_reply: false,
             approval: None,
             activation: None,
@@ -357,6 +361,18 @@ impl Server {
                         "",
                     ),
                     "/api/native/owner/prepare" | "/api/native/deploy/prepare" => {
+                        let earlier = {
+                            let state = captured.lock().unwrap();
+                            ["/api/native/owner/prepare", "/api/native/deploy/prepare"]
+                                .iter()
+                                .map(|route| state.calls.get(*route).copied().unwrap_or(0))
+                                .sum::<usize>()
+                                - 1
+                        };
+                        if let Some((status, refusal)) = plan.prepare_refusals.get(earlier) {
+                            reply(&mut stream, *status, refusal.clone(), "");
+                            continue;
+                        }
                         reply(
                             &mut stream,
                             200,
