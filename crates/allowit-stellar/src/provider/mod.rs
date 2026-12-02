@@ -129,7 +129,7 @@ fn a_missing_account_carries_the_code_and_the_next_step_of_its_role() {
         (
             rpc::WALLET_ACCOUNT_NOT_FOUND,
             "wallet_closed",
-            "Set up a new wallet",
+            "set up a new wallet for this policy",
         ),
         (
             rpc::SENDING_ACCOUNT_NOT_FOUND,

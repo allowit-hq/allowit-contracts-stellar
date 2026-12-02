@@ -107,9 +107,11 @@ pub const ACCOUNT_NOT_FOUND: &str = "Native account not found";
 /// The ledger holds no account for the owner address: it never received funds. The message
 /// states the owner's next step, and the client-visible code is `owner_account_unfunded`.
 pub const OWNER_ACCOUNT_NOT_FOUND: &str = "The network holds no account for the owner address. Send XLM to that address to create the account, then try again.";
-/// The ledger holds no account for the wallet of a policy: its owner closed it, or its setup did
-/// not complete. The client-visible code is `wallet_closed`.
-pub const WALLET_ACCOUNT_NOT_FOUND: &str = "The network holds no account for the wallet address: the wallet was closed, or its setup did not complete. Set up a new wallet for this policy.";
+/// The ledger holds no account for the wallet of a policy. The read establishes the absence at
+/// its ledger and not its cause, so the message gives the next step of each cause: a closed
+/// wallet, or a setup that the ledger does not show yet. The client-visible code is
+/// `wallet_closed`.
+pub const WALLET_ACCOUNT_NOT_FOUND: &str = "The network holds no account for the wallet address. If the wallet was closed, set up a new wallet for this policy; if its setup was sent a moment ago, try again.";
 /// The ledger holds no account for the server's own sending account, which pays the fee of a
 /// policy wallet's operation and sends the server's own transactions. It is a fault of the
 /// server's configuration, not of the owner's accounts: the message states the operator's next
@@ -166,14 +168,32 @@ pub fn find_account(rpc: &dyn Rpc, address: &str) -> Result<Option<AccountState>
         )?))),
     });
     let value = rpc.call("getLedgerEntries", json!({"keys":[xdr(&key)?]}))?;
-    // A reply that finds no entry gives an empty list, or omits the list beside its ledger.
-    if no_entry(&value) {
+    if account_entry(&value)?.is_none() {
         return Ok(None);
     }
     account_from_response(&value, address).map(Some)
 }
+/// The one entry of a `getLedgerEntries` reply for one account key, or `None` when the reply
+/// holds no entry. Only a well-formed reply establishes an absence: a valid ledger with an empty
+/// list, or with no list. More than one entry for the one key, a reply without a valid ledger
+/// and a list of another form are failed reads, because a missing account is a definite refusal
+/// of its role.
+fn account_entry(value: &Value) -> Result<Option<&Value>> {
+    let ledger = owner_observation::ledger(&value["latestLedger"]).is_ok();
+    match value.get("entries") {
+        Some(Value::Array(entries)) => match entries.as_slice() {
+            [one] => Ok(Some(one)),
+            [] if ledger => Ok(None),
+            [] => Err("Missing or invalid current ledger".into()),
+            _ => Err("Invalid account response: more than one entry for one key".into()),
+        },
+        None | Some(Value::Null) if ledger => Ok(None),
+        _ => Err("Missing account entries".into()),
+    }
+}
 /// Whether a `getLedgerEntries` reply finds no entry: an empty list, or no list beside a valid
-/// ledger. Any other reply is read as it is.
+/// ledger. Any other reply is read as it is. The trustline read uses it; an account read uses
+/// the stricter [`account_entry`].
 fn no_entry(value: &Value) -> bool {
     match value.get("entries") {
         Some(Value::Array(entries)) => entries.is_empty(),
@@ -213,14 +233,9 @@ pub fn native_balance(rpc: &dyn Rpc, address: &str) -> Result<NativeBalance> {
         )?))),
     });
     let value = rpc.call("getLedgerEntries", json!({"keys":[xdr(&key)?]}))?;
-    let entries = value["entries"]
-        .as_array()
-        .ok_or("Missing account entries")?;
-    if entries.len() != 1 {
-        return Err(ACCOUNT_NOT_FOUND.into());
-    }
+    let entry = account_entry(&value)?.ok_or(ACCOUNT_NOT_FOUND)?;
     let LedgerEntryData::Account(account) =
-        read(entries[0]["xdr"].as_str().ok_or("Missing account XDR")?)?
+        read(entry["xdr"].as_str().ok_or("Missing account XDR")?)?
     else {
         return Err("Wrong ledger entry type".into());
     };
@@ -328,13 +343,8 @@ pub(crate) fn read_account_observation(rpc: &dyn Rpc, address: &str) -> Result<A
     Ok(AccountObservation { account, ledger })
 }
 fn account_from_response(value: &Value, address: &str) -> Result<AccountState> {
-    let entries = value["entries"]
-        .as_array()
-        .ok_or("Missing account entries")?;
-    if entries.len() != 1 {
-        return Err(ACCOUNT_NOT_FOUND.into());
-    }
-    let raw = entries[0]["xdr"].as_str().ok_or("Missing account XDR")?;
+    let entry = account_entry(value)?.ok_or(ACCOUNT_NOT_FOUND)?;
+    let raw = entry["xdr"].as_str().ok_or("Missing account XDR")?;
     let LedgerEntryData::Account(account) = read(raw)? else {
         return Err("Wrong ledger entry type".into());
     };
@@ -2589,6 +2599,72 @@ mod custom_state_tests {
         assert!(custom_state(&rpc, &c, 100).unwrap().is_empty());
     }
 }
+#[cfg(test)]
+mod account_reply_tests {
+    use super::*;
+
+    /// An RPC that answers every call with one reply.
+    struct Fixed(Value);
+    impl Rpc for Fixed {
+        fn call(&self, _: &str, _: Value) -> Result<Value> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// Sol round on a784ad7: a missing account is a definite refusal of its role, so only a
+    /// well-formed reply that holds no entry is one. Any other reply is a failed read.
+    #[test]
+    fn only_a_well_formed_reply_without_an_entry_is_a_missing_account() {
+        let owner = stellar_strkey::ed25519::PublicKey([7; 32]).to_string();
+        for absent in [
+            json!({"latestLedger": 10, "entries": []}),
+            json!({"latestLedger": 10}),
+            json!({"latestLedger": 10, "entries": null}),
+        ] {
+            let rpc = Fixed(absent.clone());
+            assert_eq!(
+                get_account(&rpc, &owner).unwrap_err(),
+                ACCOUNT_NOT_FOUND,
+                "{absent}"
+            );
+            assert_eq!(
+                native_balance(&rpc, &owner).unwrap_err(),
+                ACCOUNT_NOT_FOUND,
+                "{absent}"
+            );
+            assert!(find_account(&rpc, &owner).unwrap().is_none(), "{absent}");
+            for (read, missing) in [
+                (get_owner_account(&rpc, &owner), OWNER_ACCOUNT_NOT_FOUND),
+                (get_wallet_account(&rpc, &owner), WALLET_ACCOUNT_NOT_FOUND),
+                (get_sending_account(&rpc, &owner), SENDING_ACCOUNT_NOT_FOUND),
+            ] {
+                assert_eq!(read.unwrap_err(), missing, "{absent}");
+            }
+        }
+        // More than one entry for one key, a reply without a valid ledger and a reply that is no
+        // ledger reply establish nothing: no reader takes them for a missing account.
+        for broken in [
+            json!({"latestLedger": 10, "entries": [{"xdr": "AA"}, {"xdr": "AA"}]}),
+            json!({"entries": []}),
+            json!({"latestLedger": "10", "entries": []}),
+            json!({"latestLedger": 0, "entries": []}),
+            json!({"latestLedger": null}),
+            json!({"error": "x"}),
+            json!({"latestLedger": 10, "entries": "none"}),
+        ] {
+            let rpc = Fixed(broken.clone());
+            for error in [
+                get_account(&rpc, &owner).map(drop).unwrap_err(),
+                native_balance(&rpc, &owner).map(drop).unwrap_err(),
+                find_account(&rpc, &owner).map(drop).unwrap_err(),
+                get_wallet_account(&rpc, &owner).map(drop).unwrap_err(),
+            ] {
+                assert!(missing_account_code(&error).is_none(), "{broken}: {error}");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod owner_read_tests {
     use super::*;

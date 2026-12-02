@@ -371,7 +371,7 @@ the settlement service returns (`invalidReason`, `errorReason`) belong to that p
 
 An address without an account on the ledger has the refusal of its role, and the message of the role says who does
 what next (`rpc::missing_account_code`): `owner_account_unfunded` for the owner's address, which the owner funds;
-`wallet_closed` for the wallet account of a policy, which needs a new wallet; `service_not_configured` for the server's
+`wallet_closed` for the wallet account of a policy, which needs a new wallet when it was closed; `service_not_configured` for the server's
 own sending account, which the server's operator funds or replaces; and `account_not_found` for any other address.
 `rpc::get_owner_account`, `get_wallet_account` and `get_sending_account` read an account in its role, and
 `admin::Deployer` reads the owner's account for a creation and the sending account for an upload or a renewal.
@@ -381,10 +381,10 @@ owner workflow keeps these refusals whole; any other failed account read stays o
 A Custom policy source that the source gate refuses is `custom_source_rejected`, not `custom_build_failed`: the owner
 drafts the policy again, and another build of the same source cannot pass.
 
-Every error of the policy keeps the code `policy_denied`, which the server counts as a denial. Its message names the
-error and the reader's next step: change the request or the policy for a rule's denial, correct a value for
-`MissingParam` or `InvalidParam`, the operator's price for `Unpriced`, and the owner's review of the policy for any
-other error.
+Every error of the policy that `provider::diagnostics` names keeps the code `policy_denied`, which the server counts
+as a denial. Its message names the error and the reader's next step: change the request or the policy for a rule's
+denial, correct a value for `MissingParam` or `InvalidParam`, the owner's review of the limits or the operator's price
+for `Unpriced`, and the owner's review of the policy for any other error.
 
 ## Owner setup
 

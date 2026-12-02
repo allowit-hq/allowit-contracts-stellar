@@ -6340,7 +6340,7 @@ mod owner_steps {
             (
                 rpc::WALLET_ACCOUNT_NOT_FOUND,
                 "wallet_closed",
-                "Set up a new wallet",
+                "set up a new wallet for this policy",
             ),
             (
                 rpc::SENDING_ACCOUNT_NOT_FOUND,

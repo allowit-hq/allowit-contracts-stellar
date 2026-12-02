@@ -73,7 +73,8 @@ fn wallet_error_code(name: &str) -> &'static str {
 }
 /// What the reader does after an error of the policy, by the error and its rule. The catalogue
 /// gives the code only a title, so this text is the step that an agent or an owner reads. Every
-/// error of the policy keeps the code `policy_denied`: the server counts it as a denial.
+/// error of the policy that this module names keeps the code `policy_denied`: the server counts
+/// it as a denial.
 fn policy_step(name: &str, rule: Option<&str>) -> &'static str {
     match (rule, name) {
         (Some(_), _) | (None, "PolicyDenied") => {
@@ -82,8 +83,10 @@ fn policy_step(name: &str, rule: Option<&str>) -> &'static str {
         (None, "MissingParam" | "InvalidParam") => {
             "A value is missing or has the wrong form: correct the request, or ask the owner to correct the policy's values."
         }
+        // The expense can be this request's or one that the counted totals already hold, so
+        // the step names both who can act.
         (None, "Unpriced") => {
-            "An expense that the policy counts has no price: the server's operator supplies the price."
+            "An expense that the policy counts has no price: ask the owner to review the policy's limits, or the server's operator to price the expense."
         }
         _ => "The policy itself failed on this request: ask the owner to review the policy.",
     }
@@ -265,7 +268,7 @@ mod tests {
             (
                 rpc::WALLET_ACCOUNT_NOT_FOUND,
                 "wallet_closed",
-                "Set up a new wallet",
+                "set up a new wallet for this policy",
             ),
             (
                 rpc::SENDING_ACCOUNT_NOT_FOUND,

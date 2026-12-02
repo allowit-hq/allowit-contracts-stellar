@@ -176,7 +176,7 @@ fn a_setup_whose_owner_has_no_account_is_the_owners_refusal_before_any_signature
     assert_eq!(other.api_code, None);
 }
 /// TASK-1249: an owner step on a Native wallet reads the wallet account. A wallet address without
-/// an account was closed, or its setup did not complete: the refusal reaches the host with
+/// an account is absent at the ledger of the read: the refusal reaches the host with
 /// `wallet_closed` and the owner's next step.
 #[test]
 fn an_owner_step_on_a_wallet_without_an_account_is_wallet_closed() {
@@ -200,7 +200,7 @@ fn an_owner_step_on_a_wallet_without_an_account_is_wallet_closed() {
     assert!(
         error
             .message
-            .contains("Set up a new wallet for this policy")
+            .contains("set up a new wallet for this policy")
     );
     assert!(error.config);
 }
