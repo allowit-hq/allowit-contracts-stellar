@@ -2,7 +2,7 @@
 //! and every read reaches that ledger alone, so no test here has a server to ask.
 use super::*;
 use crate::test_support::{owner::native_selection, replay::WalletReplay, sign_digest};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -30,6 +30,10 @@ struct Fixture {
     store: Store,
     key: Key,
     now: Cell<u64>,
+    /// Each statement that the workflow asked the owner to confirm.
+    asked: RefCell<Vec<String>>,
+    /// The owner declines the next confirmations.
+    declines: Cell<bool>,
 }
 fn fixture() -> Fixture {
     let selection = native_selection();
@@ -45,6 +49,8 @@ fn fixture() -> Fixture {
         _dir: dir,
         store,
         now: Cell::new(NOW),
+        asked: RefCell::new(vec![]),
+        declines: Cell::new(false),
     }
 }
 impl Fixture {
@@ -69,6 +75,13 @@ impl Fixture {
                 poll: Poll {
                     attempts: 1,
                     interval: std::time::Duration::ZERO,
+                },
+                confirm: &|statement| {
+                    self.asked.borrow_mut().push(statement.to_owned());
+                    if self.declines.get() {
+                        return Err(Error::usage("The owner declined"));
+                    }
+                    Ok(())
                 },
             },
             &self.selection,
@@ -98,10 +111,7 @@ impl Fixture {
     }
 }
 fn everything() -> StepAction {
-    StepAction::Withdraw {
-        amount: None,
-        units: None,
-    }
+    StepAction::Withdraw { units: None }
 }
 /// The operations of a sent transaction, after the check that the owner's account is its source.
 fn operations(f: &Fixture, signed: &str) -> Vec<stellar_xdr::Operation> {
@@ -249,7 +259,6 @@ fn a_return_of_a_stated_amount_is_one_payment_of_that_amount() {
     assert_eq!(
         action,
         StepAction::Withdraw {
-            amount: Some("2.5".into()),
             units: Some(25_000_000)
         }
     );
@@ -304,24 +313,136 @@ fn a_run_that_stopped_after_its_signature_sends_the_same_bytes() {
     assert_eq!((f.signatures(), f.ledger.sent().len()), (2, 2));
 }
 
-/// A step that the network rejects never left this client: it is dropped, and the next run
-/// builds a new step from the ledger.
+/// A step that the endpoint rejects stays retained: the endpoint took the bytes, and its
+/// rejection is no proof that the network never applies them. The next run sends the same bytes
+/// and asks for no second signature.
 #[test]
-fn a_rejected_step_is_dropped_and_built_again() {
+fn a_rejected_step_stays_retained_and_the_same_bytes_go_out_again() {
     let f = fixture();
     f.ledger.reject_next();
     let refused = f.run("stop-0001", StepAction::Pause).unwrap_err();
     assert!(
-        refused.message.starts_with("Stellar rejected transaction "),
+        refused.message.starts_with("Stellar rejected transaction ")
+            && refused
+                .message
+                .ends_with("The signed step stays retained: run the same request ID again."),
         "{}",
         refused.message
     );
-    assert!(f.record("stop-0001").steps.is_empty());
+    let retained = f.record("stop-0001");
+    assert!(retained.steps[0].submitted);
+    let signed = retained.steps[0].signed_xdr.clone().unwrap();
     assert!(f.agent_signs());
     let out = f.run("stop-0001", StepAction::Pause).unwrap();
     assert_eq!(out.transactions.len(), 1);
-    assert_eq!((f.signatures(), f.ledger.sent().len()), (2, 1));
+    assert_eq!((f.signatures(), f.ledger.sent().len()), (1, 1));
+    assert_eq!(f.ledger.sent()[0].signed, signed);
     assert!(!f.agent_signs());
+    // The owner confirmed the one transaction once.
+    assert_eq!(f.asked.borrow().len(), 1);
+}
+
+/// The owner confirms each transaction in the rail's words before the key signs it: the
+/// network, the wallet, the key that gains or loses authority, the amount and the recipient. A
+/// declined transaction is not signed and leaves no step. An action whose result the ledger
+/// already shows asks nothing.
+#[test]
+fn the_owner_confirms_each_transaction_in_the_rails_words_before_the_key_signs() {
+    let f = fixture();
+    let c = f.selection.config.clone();
+    let wallet = format!("the wallet account {} on {}", c.wallet, c.network);
+    f.declines.set(true);
+    let declined = f.run("stop-0001", StepAction::Pause).unwrap_err();
+    assert_eq!(declined.message, "The owner declined");
+    assert_eq!((f.signatures(), f.ledger.sent().len()), (0, 0));
+    assert!(f.store.load::<Record>("stop-0001").unwrap().is_none());
+    f.declines.set(false);
+    f.run("stop-0001", StepAction::Pause).unwrap();
+    f.run("stop-0002", StepAction::Pause).unwrap();
+    f.run("stop-0003", everything()).unwrap();
+    f.run(
+        "stop-0004",
+        StepAction::Withdraw {
+            units: Some(25_000_000),
+        },
+    )
+    .unwrap_err();
+    f.run("stop-0005", StepAction::Resume).unwrap();
+    f.run("stop-0006", StepAction::Close).unwrap();
+    let asked = f.asked.borrow();
+    assert_eq!(
+        *asked,
+        [
+            // The declined pause and the pause.
+            format!(
+                "Pause {wallet}: remove its agent signer {}. The agent can no longer pay from it.",
+                c.agent
+            ),
+            format!(
+                "Pause {wallet}: remove its agent signer {}. The agent can no longer pay from it.",
+                c.agent
+            ),
+            format!(
+                "Return every spendable unit of {} from {wallet} to its owner {}.",
+                c.asset_symbol, c.owner
+            ),
+            // The wallet holds nothing now: the ledger refuses this payment after the owner
+            // confirmed and signed it.
+            format!(
+                "Return 2.5 {} from {wallet} to its owner {}.",
+                c.asset_symbol, c.owner
+            ),
+            format!(
+                "Resume {wallet}: add the agent {} as a signer. That key can pay from the wallet again, together with the server {}.",
+                c.agent, c.server
+            ),
+            format!(
+                "Close {wallet}: return what it holds to its owner {}, remove its signers and merge the account into the owner's account.",
+                c.owner
+            ),
+        ]
+    );
+    assert_eq!(decimal(25_000_000), "2.5");
+    assert_eq!(decimal(10_000_000), "1");
+    assert_eq!(decimal(1), "0.0000001");
+}
+
+/// A retained step must be a transaction of its record's action. The owner's signed bytes of
+/// another action, placed in the record, are refused and not sent.
+#[test]
+fn a_retained_step_of_another_action_is_refused_and_not_sent() {
+    let f = fixture();
+    let stops = |f: &Fixture, id: &str, action: StepAction| {
+        let before = f.signatures();
+        f.run_on(
+            f.ledger.clone(),
+            &|| {
+                if f.signatures() > before {
+                    Err(Error::config("the run stops here"))
+                } else {
+                    Ok(NOW)
+                }
+            },
+            id,
+            action,
+            100_000,
+        )
+        .unwrap_err()
+    };
+    // Two runs that stop after their signature: a pause and a return.
+    stops(&f, "stop-0001", StepAction::Pause);
+    stops(&f, "stop-0002", everything());
+    let mut pause = f.record("stop-0001");
+    let other = f.record("stop-0002");
+    assert_eq!(other.steps[0].packet.action, "withdraw");
+    pause.steps = other.steps;
+    f.store.save("stop-0001", &pause).unwrap();
+    let refused = f.run("stop-0001", StepAction::Pause).unwrap_err();
+    assert_eq!(
+        refused.message,
+        "The owner transaction is no transaction of this owner action"
+    );
+    assert!(f.ledger.sent().is_empty());
 }
 
 /// An endpoint that takes no transaction: every send is lost before the network.
@@ -420,6 +541,7 @@ fn a_step_outside_the_owners_selection_is_refused_before_any_signature() {
             signer: &other,
             clock: &clock,
             poll: Poll::default(),
+            confirm: &|statement| panic!("asked the owner: {statement}"),
         },
         &f.selection,
         "stop-0001",
@@ -447,6 +569,7 @@ fn a_step_outside_the_owners_selection_is_refused_before_any_signature() {
             signer: &f.key,
             clock: &clock,
             poll: Poll::default(),
+            confirm: &|statement| panic!("asked the owner: {statement}"),
         },
         &contract,
         "stop-0001",
@@ -517,6 +640,8 @@ struct Contract {
     ledger: u32,
     /// Each sent call: its function, its arguments, its hash and its signed envelope.
     sent: Vec<(String, Vec<stellar_xdr::ScVal>, String, String)>,
+    /// The endpoint's balance reads lag: they give the balances of the wallet's first ledger.
+    stale: bool,
 }
 impl ContractLedger {
     fn new(config: WalletConfig) -> Self {
@@ -529,6 +654,7 @@ impl ContractLedger {
                 xlm: 20_000_000,
                 ledger: 120,
                 sent: vec![],
+                stale: false,
             }),
         }
     }
@@ -610,10 +736,11 @@ impl rpc::Rpc for ContractLedger {
             "simulateTransaction" => {
                 let (_, call) = Self::call_of(params["transaction"].as_str().unwrap());
                 if call.function_name.0.as_slice() == b"balance" {
-                    let held = if call.contract_address == addr(&c.asset) {
-                        state.asset
-                    } else {
-                        state.xlm
+                    let held = match (state.stale, call.contract_address == addr(&c.asset)) {
+                        (true, true) => 50_000_000,
+                        (true, false) => 20_000_000,
+                        (false, true) => state.asset,
+                        (false, false) => state.xlm,
                     };
                     return Ok(json!({"results":[{"xdr":enc(&money(held))}]}));
                 }
@@ -718,6 +845,7 @@ fn the_owner_stops_a_contract_wallet_and_takes_the_funds_back_with_no_server() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().canonicalize().unwrap().join("owner")).unwrap();
     let key = Key(selection.config.owner.clone(), AtomicUsize::new(0));
+    let asked = RefCell::new(Vec::<String>::new());
     let run = |id: &str, action: StepAction| {
         wallet_step(
             StepCapabilities {
@@ -728,6 +856,10 @@ fn the_owner_stops_a_contract_wallet_and_takes_the_funds_back_with_no_server() {
                 poll: Poll {
                     attempts: 1,
                     interval: std::time::Duration::ZERO,
+                },
+                confirm: &|statement| {
+                    asked.borrow_mut().push(statement.to_owned());
+                    Ok(())
                 },
             },
             &selection,
@@ -793,7 +925,43 @@ fn the_owner_stops_a_contract_wallet_and_takes_the_funds_back_with_no_server() {
     // The owner resumes the wallet at the next deployment version.
     let resumed = run("stop-0005", StepAction::Resume).unwrap();
     assert_eq!(resumed.state, "active");
+    {
+        let state = ledger.state.lock().unwrap();
+        assert!(!state.paused && state.version == 3);
+        assert_eq!(state.sent.len(), 4);
+    }
+    // The owner confirmed each of the four transactions in the rail's words.
+    let c = &selection.config;
+    let wallet = format!("the contract wallet {} on {}", c.wallet, c.network);
+    assert_eq!(
+        *asked.borrow(),
+        [
+            format!("Pause {wallet}: the wallet refuses its agent's payments while it is paused."),
+            format!(
+                "Return every unit of {} that {wallet} holds to its owner {}.",
+                c.asset_symbol, c.owner
+            ),
+            format!(
+                "Return every unit of XLM that {wallet} holds to its owner {}.",
+                c.owner
+            ),
+            format!("Resume {wallet}: the agent that the wallet holds can pay again."),
+        ]
+    );
+    // An endpoint whose balance reads lag still shows the first balances. One request returns
+    // each token once: the owner signs no second return of a token for a balance that is gone.
+    {
+        let mut state = ledger.state.lock().unwrap();
+        (state.asset, state.xlm, state.stale) = (50_000_000, 20_000_000, true);
+    }
+    let lagging = run("stop-0006", everything()).unwrap();
+    assert_eq!(lagging.receipts.len(), 2);
+    assert_eq!(key.1.load(Ordering::SeqCst), 6);
+    assert_eq!(
+        run("stop-0006", everything()).unwrap().transactions,
+        lagging.transactions
+    );
+    assert_eq!(key.1.load(Ordering::SeqCst), 6);
     let state = ledger.state.lock().unwrap();
-    assert!(!state.paused && state.version == 3);
-    assert_eq!(state.sent.len(), 4);
+    assert_eq!((state.asset, state.xlm, state.sent.len()), (0, 0, 6));
 }

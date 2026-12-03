@@ -945,6 +945,32 @@ impl Provider {
         })?;
         sender.account()
     }
+    /// The owner step that returns all that the contract wallet of `i` holds of `token`, the
+    /// installed asset or XLM, to its owner: one `recover` call, priced within the installed fee
+    /// ceiling. A wallet that holds none of the token refuses with the problem code
+    /// `nothing_to_return`. The owner's own client names each token of a full return itself, so
+    /// that it returns no token twice.
+    pub(crate) fn prepare_recovery(
+        &self,
+        i: &Installation,
+        token: &str,
+        now: u64,
+    ) -> Result<OwnerPacket> {
+        use allowit_core::admin::RecoverFunds;
+        let c = self.config(i)?;
+        if c.route != WalletRoute::PolicyWallet {
+            return Err(Error::unsupported(
+                "Only a contract wallet returns a named token",
+            ));
+        }
+        let mut admin = native::admin::OwnerAdmin {
+            rpc: self.rpc(),
+            config: &c,
+            now,
+        };
+        let p = checked(checked(admin.recover_funds(token))?.owner_transaction())?;
+        Ok(OwnerPacket(packet(&c.network, &p)?))
+    }
     /// The provider over an RPC endpoint of this crate, for the owner's own client.
     pub(crate) fn from_rpc(network: &str, rpc: std::sync::Arc<dyn rpc::Rpc>) -> Self {
         Self::from_rpc_inner(network, rpc)

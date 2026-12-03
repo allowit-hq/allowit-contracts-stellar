@@ -1,15 +1,17 @@
 //! The owner's steps on an installed wallet that need no server: pause, resume, a return of funds
-//! and the close of a wallet account. The owner's own client builds each step from the owner's
-//! document and the owner's RPC endpoint, with the builders that the server's preparation uses
-//! ([`RuntimeProvider::prepare_owner`]), the owner's key signs it, and the client sends it to the
-//! network and reads its receipt there. Nothing here asks the Allowit server, so the owner ends
-//! the agent's payments and takes the funds back while that server does not answer.
+//! and the close of a wallet account. The owner's own client builds each transaction from the
+//! owner's document and the owner's RPC endpoint, with the builders that the server's preparation
+//! uses ([`RuntimeProvider::prepare_owner`]). It states what the transaction does and asks the
+//! owner's confirmation, the owner's key signs it, and the client sends it to the network and
+//! reads its receipt there. Nothing here asks the Allowit server, so the owner ends the agent's
+//! payments and takes the funds back while that server does not answer.
 //!
-//! The step is built from the owner's own inputs in this process and signed here, so no other
-//! party chooses its bytes. Only a signed step is retained: a run that stopped before the
-//! signature left nothing, and the next run builds the step again from the ledger. A retained
-//! step is the owner's signed transaction; a run sends it again, never another one, until its
-//! receipt ends it or the network proves that it can no longer apply.
+//! Only a signed transaction is retained: a run that stopped before the signature left nothing,
+//! and the next run builds the transaction again from the ledger. A retained transaction is the
+//! owner's signed bytes of this action. A run sends those bytes again, and signs no other
+//! transaction in their place, until their receipt ends them, or they are past their send cutoff
+//! and either never left this client or the network proves that they never applied. A send that
+//! the network rejected keeps its bytes: the endpoint's word that it dropped them is no proof.
 use super::*;
 use crate::host::runtime::OwnerAction as Prepare;
 use crate::host::vendors::RuntimeProvider;
@@ -19,32 +21,29 @@ use crate::provider::{runtime::Poll, server};
 const OWNER_TRANSACTION_FAILED: &str = "owner_transaction_failed";
 /// The rail's code of a return from a wallet that holds nothing to return.
 const NOTHING_TO_RETURN: &str = "nothing_to_return";
-/// The most transactions of one owner action. A return of everything from a contract wallet of
-/// another asset than XLM takes two: the asset, then the XLM that the wallet holds for its gas.
-const MAX_STEPS: usize = 4;
 
 /// What the caller lends to an owner step: its store, its RPC endpoint, the owner's key, its
-/// clock and how long a run waits for the network's receipt. No key or store leaves the caller.
+/// clock, how long a run waits for the network's receipt, and the owner's confirmation of each
+/// transaction before the key signs it. No key or store leaves the caller.
 #[derive(Clone)]
-pub struct StepCapabilities<'a> {
+pub(crate) struct StepCapabilities<'a> {
     pub store: &'a Store,
     pub rpc: std::sync::Arc<dyn rpc::Rpc>,
     pub signer: &'a dyn OwnerSigner,
     pub clock: &'a dyn Fn() -> Result<u64>,
     pub poll: Poll,
+    pub confirm: &'a dyn Fn(&str) -> Result<()>,
 }
 
 /// One owner action on an installed wallet, as the workflow record keeps it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub enum StepAction {
+pub(crate) enum StepAction {
     Pause,
     Resume,
-    /// A return of `units` base units of the installed asset, stated as `amount`, to the owner.
-    /// Without an amount, every spendable amount returns.
+    /// A return of `units` base units of the installed asset to the owner. Without them, every
+    /// spendable amount returns.
     Withdraw {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        amount: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         units: Option<i128>,
     },
@@ -52,20 +51,13 @@ pub enum StepAction {
 }
 impl StepAction {
     /// The action of Core's request, with the amount of a return in base units.
-    pub fn of(action: crate::host::owner::WalletStepAction<'_>) -> Result<Self> {
+    pub(crate) fn of(action: crate::host::owner::WalletStepAction<'_>) -> Result<Self> {
         use crate::host::owner::WalletStepAction as A;
         Ok(match action {
             A::Pause => Self::Pause,
             A::Resume => Self::Resume,
-            A::Withdraw { amount: None } => Self::Withdraw {
-                amount: None,
-                units: None,
-            },
-            A::Withdraw {
-                amount: Some(amount),
-            } => Self::Withdraw {
-                units: Some(amount_units(amount)?),
-                amount: Some(amount.into()),
+            A::Withdraw { amount } => Self::Withdraw {
+                units: amount.map(amount_units).transpose()?,
             },
             A::Close => Self::Close,
         })
@@ -79,6 +71,20 @@ impl StepAction {
             Self::Close => "closed",
         }
     }
+    /// Whether `name` is the rail's name of a transaction of this action on a wallet of `route`:
+    /// a classic transaction of a wallet account, or one call of a contract wallet.
+    fn names(&self, route: &WalletRoute, name: &str) -> bool {
+        let expected = match (route, self) {
+            (WalletRoute::Native, Self::Pause) => "pause",
+            (WalletRoute::Native, Self::Resume) => "resume",
+            (WalletRoute::Native, Self::Withdraw { .. }) => "withdraw",
+            (WalletRoute::Native, Self::Close) => "close",
+            (WalletRoute::PolicyWallet, Self::Pause | Self::Resume) => "set_pause",
+            (WalletRoute::PolicyWallet, Self::Withdraw { .. }) => "recover",
+            _ => return false,
+        };
+        name == expected
+    }
 }
 
 /// A rail error with its own text. The workflows of a server-prepared step hide the text of a
@@ -88,10 +94,39 @@ fn read<T>(value: native::Result<T>) -> Result<T> {
     value.map_err(crate::provider::failure)
 }
 
+/// Base units of a Stellar asset as decimal text: every asset has seven decimals.
+fn decimal(units: i128) -> String {
+    let text = format!("{}.{:07}", units / 10_000_000, units % 10_000_000);
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// The check of a transaction of this record's action, fresh or retained: the rail names it as
+/// a transaction of the action, and it declares a fee within the record's fee limit.
+fn of_this_action(record: &Record, action: &StepAction, unsigned: &OwnerTransaction) -> Result<()> {
+    if !action.names(&record.selection.config.route, &unsigned.action) {
+        return Err(Error::config(
+            "The owner transaction is no transaction of this owner action",
+        ));
+    }
+    let fee = server::declared_fee(&unsigned.transaction_xdr)?;
+    if fee > record.max_fee_stroops {
+        return Err(Error::usage(format!(
+            "The fee limit is below the fee of {fee} stroops of this owner step"
+        )));
+    }
+    Ok(())
+}
+
 /// The unsigned transaction and the signed bytes of a retained step, after the checks of every
 /// retained signed owner transaction: the bytes are the unsigned transaction with exactly one
-/// signature, and that signature is the owner's over the transaction's hash.
-fn retained(c: &WalletConfig, step: &RetainedStep) -> Result<(OwnerTransaction, String)> {
+/// signature, that signature is the owner's over the transaction's hash, and the transaction is
+/// one of this record's action within its fee limit.
+fn retained(
+    record: &Record,
+    action: &StepAction,
+    step: &RetainedStep,
+) -> Result<(OwnerTransaction, String)> {
+    let c = &record.selection.config;
     let (Some(signed), Some(signature)) = (&step.signed_xdr, &step.signature) else {
         return Err(Error::config("Retained owner signature is incomplete"));
     };
@@ -107,6 +142,7 @@ fn retained(c: &WalletConfig, step: &RetainedStep) -> Result<(OwnerTransaction, 
         &unsigned, signed,
     ))?;
     read(native::signing::verify_digest(&c.owner, &hash, signature))?;
+    of_this_action(record, action, &unsigned)?;
     Ok((unsigned, signed.clone()))
 }
 
@@ -128,36 +164,70 @@ fn paused(rpc: &dyn rpc::Rpc, c: &WalletConfig, now: u64) -> Result<bool> {
     )
 }
 
-/// The next transaction of an owner action.
-enum Next {
-    /// One owner step on the wallet.
-    Step(Prepare),
-    /// The close of a wallet account.
-    Close,
+/// The token that a retained `recover` call of a contract wallet returns: its first argument.
+fn recovered_token(step: &RetainedStep) -> Result<String> {
+    use stellar_xdr::{HostFunction, OperationBody, ScVal, TransactionEnvelope};
+    let unknown = || Error::config("Retained owner step is no return of a contract wallet");
+    let TransactionEnvelope::Tx(envelope) = read(native::read::<TransactionEnvelope>(
+        &step.packet.transaction_xdr,
+    ))?
+    else {
+        return Err(unknown());
+    };
+    let [operation] = envelope.tx.operations.as_slice() else {
+        return Err(unknown());
+    };
+    let OperationBody::InvokeHostFunction(invoke) = &operation.body else {
+        return Err(unknown());
+    };
+    let HostFunction::InvokeContract(call) = &invoke.host_function else {
+        return Err(unknown());
+    };
+    match call.args.first() {
+        Some(ScVal::Address(token)) => read(native::address_text(token)),
+        _ => Err(unknown()),
+    }
+}
+
+/// One transaction that the action still needs: the rail's packet and what it does, in words
+/// for the owner's confirmation.
+struct Planned {
+    packet: crate::host::runtime::OwnerPacket,
+    statement: String,
 }
 
 /// The transaction that the action still needs, by the record and by what the ledger shows now.
 /// `None`: the action is done, and nothing more is signed. An action of one transaction is done
 /// once the ledger confirmed that transaction; before it, the ledger says whether its result is
-/// already there. A return of everything asks the ledger after each transaction.
-fn remaining(
+/// already there. A return of everything from a wallet account is one payment of the installed
+/// asset. From a contract wallet it is one call for each token that the wallet holds, the
+/// installed asset and then XLM, and no token is returned twice under one request ID, whatever
+/// balance a later read shows.
+fn plan(
     provider: &server::Provider,
     rpc: &dyn rpc::Rpc,
     record: &Record,
     action: &StepAction,
     installation: &crate::host::runtime::Installation,
     now: u64,
-) -> Result<Option<Next>> {
+) -> Result<Option<Planned>> {
     let c = &record.selection.config;
-    let everything = matches!(action, StepAction::Withdraw { units: None, .. });
-    if !everything && !record.steps.is_empty() {
+    let fee = u64::from(record.max_fee_stroops);
+    let account = c.route == WalletRoute::Native;
+    let wallet = if account {
+        format!("the wallet account {} on {}", c.wallet, c.network)
+    } else {
+        format!("the contract wallet {} on {}", c.wallet, c.network)
+    };
+    let everything = matches!(action, StepAction::Withdraw { units: None });
+    if !record.steps.is_empty() && (account || !everything) {
         return Ok(None);
     }
     // A wallet account that its owner closed is gone: its agent cannot pay and it holds nothing.
     // A contract wallet never closes.
     if provider.wallet_closed(installation)? {
         return match action {
-            StepAction::Pause | StepAction::Close | StepAction::Withdraw { units: None, .. } => {
+            StepAction::Pause | StepAction::Close | StepAction::Withdraw { units: None } => {
                 Ok(None)
             }
             StepAction::Resume | StepAction::Withdraw { .. } => Err(Error::usage(
@@ -165,27 +235,117 @@ fn remaining(
             )),
         };
     }
-    Ok(match action {
+    let prepare = |step: Prepare| provider.prepare_owner(installation, step, fee, now);
+    // A return is done when the wallet holds nothing of the token to return.
+    let held = |prepared: Result<crate::host::runtime::OwnerPacket>| match prepared {
+        Ok(packet) => Ok(Some(packet)),
+        Err(refused) if provider.problem(&refused).code == NOTHING_TO_RETURN => Ok(None),
+        Err(refused) => Err(refused),
+    };
+    let planned = |packet, statement| Ok(Some(Planned { packet, statement }));
+    match action {
         StepAction::Pause => {
-            (!paused(rpc, c, now)?).then_some(Next::Step(Prepare::SetPause { paused: true }))
+            if paused(rpc, c, now)? {
+                return Ok(None);
+            }
+            let effect = if account {
+                format!(
+                    "remove its agent signer {}. The agent can no longer pay from it.",
+                    c.agent
+                )
+            } else {
+                "the wallet refuses its agent's payments while it is paused.".to_owned()
+            };
+            planned(
+                prepare(Prepare::SetPause { paused: true })?,
+                format!("Pause {wallet}: {effect}"),
+            )
         }
         StepAction::Resume => {
-            paused(rpc, c, now)?.then_some(Next::Step(Prepare::SetPause { paused: false }))
+            if !paused(rpc, c, now)? {
+                return Ok(None);
+            }
+            let effect = if account {
+                format!(
+                    "add the agent {} as a signer. That key can pay from the wallet again, together with the server {}.",
+                    c.agent, c.server
+                )
+            } else {
+                "the agent that the wallet holds can pay again.".to_owned()
+            };
+            planned(
+                prepare(Prepare::SetPause { paused: false })?,
+                format!("Resume {wallet}: {effect}"),
+            )
         }
-        StepAction::Withdraw {
-            units: Some(units), ..
-        } => Some(Next::Step(Prepare::Recover {
-            units: Some(*units),
-            recipient: None,
-        })),
-        // Every spendable amount returns to the owner and the wallet stays. A wallet account
-        // names the owner as the recipient: without one, the rail's return closes the account.
-        StepAction::Withdraw { units: None, .. } => Some(Next::Step(Prepare::Recover {
-            units: None,
-            recipient: (c.route == WalletRoute::Native).then(|| c.owner.clone()),
-        })),
-        StepAction::Close => Some(Next::Close),
-    })
+        StepAction::Withdraw { units: Some(units) } => planned(
+            prepare(Prepare::Recover {
+                units: Some(*units),
+                recipient: None,
+            })?,
+            format!(
+                "Return {} {} from {wallet} to its owner {}.",
+                decimal(*units),
+                c.asset_symbol,
+                c.owner
+            ),
+        ),
+        // Every spendable unit returns to the owner and the account stays. The rail's return
+        // without a recipient closes the account, so this one names the owner.
+        StepAction::Withdraw { units: None } if account => {
+            let Some(packet) = held(prepare(Prepare::Recover {
+                units: None,
+                recipient: Some(c.owner.clone()),
+            }))?
+            else {
+                return Ok(None);
+            };
+            planned(
+                packet,
+                format!(
+                    "Return every spendable unit of {} from {wallet} to its owner {}.",
+                    c.asset_symbol, c.owner
+                ),
+            )
+        }
+        StepAction::Withdraw { units: None } => {
+            let xlm = read(native::sac_address(
+                &c.network,
+                &stellar_xdr::Asset::Native,
+            ))?;
+            let mut tokens = vec![(&c.asset, c.asset_symbol.as_str())];
+            if c.asset != xlm {
+                tokens.push((&xlm, "XLM"));
+            }
+            let returned = record
+                .steps
+                .iter()
+                .map(recovered_token)
+                .collect::<Result<Vec<_>>>()?;
+            for (token, symbol) in tokens {
+                if returned.contains(token) {
+                    continue;
+                }
+                if let Some(packet) = held(provider.prepare_recovery(installation, token, now))? {
+                    return planned(
+                        packet,
+                        format!(
+                            "Return every unit of {symbol} that {wallet} holds to its owner {}.",
+                            c.owner
+                        ),
+                    );
+                }
+            }
+            Ok(None)
+        }
+        StepAction::Close => planned(
+            provider.prepare_close(installation, fee, now)?,
+            format!(
+                "Close {wallet}: return what it holds to its owner {}, remove its signers and merge the account into the owner's account.",
+                c.owner
+            ),
+        ),
+    }
 }
 
 /// The receipt of the signed step with hash `hash`, once the ledger included it, read from the
@@ -227,8 +387,9 @@ fn failed(step: &RetainedStep) -> Error {
 /// Run one owner action on the installed wallet of `selection` without the server, under the
 /// request ID `id`: see the module text. `max_fee` bounds the declared fee of each transaction,
 /// in stroops. The outcome selects the same installation and lists the transactions that the
-/// ledger confirmed; it lists none when the ledger already showed the result.
-pub fn wallet_step(
+/// ledger confirmed; it lists none when the ledger already showed the result. The caller gives
+/// the store of this request alone: the SDK opens it under its lock for each call.
+pub(crate) fn wallet_step(
     capabilities: StepCapabilities<'_>,
     selection: &OwnerPolicy,
     id: &str,
@@ -241,6 +402,7 @@ pub fn wallet_step(
         signer,
         clock,
         poll,
+        confirm,
     } = capabilities;
     let rpc = endpoint.as_ref();
     if !crate::host::request::request_id_valid(id) || max_fee < 100 {
@@ -294,7 +456,7 @@ pub fn wallet_step(
     };
     let c = record.selection.config.clone();
     for step in &record.steps {
-        let (unsigned, signed) = retained(&c, step)?;
+        let (unsigned, signed) = retained(&record, &action, step)?;
         if let Some(receipt) = &step.receipt {
             read(rpc::validate_receipt(
                 receipt,
@@ -314,14 +476,15 @@ pub fn wallet_step(
     network(rpc, &c.network)?;
     let provider = server::Provider::from_rpc(&c.network, endpoint.clone());
     let installation = server::owner_installation(&c, &record.selection.policy.id)?;
-    // Each round resolves the open step, or builds, signs and retains the next one. One more
-    // round finds that nothing is left.
-    for _ in 0..=2 * MAX_STEPS {
+    // Each round resolves the open step, or builds, signs and retains the next one. An action
+    // needs at most two transactions; further rounds serve a step that lapsed and is built
+    // again.
+    for _ in 0..8 {
         if record.complete {
             break;
         }
         if let Some(index) = record.steps.iter().rposition(|s| s.receipt.is_none()) {
-            let (unsigned, signed) = retained(&c, &record.steps[index])?;
+            let (unsigned, signed) = retained(&record, &action, &record.steps[index])?;
             let hash = unsigned.transaction_hash;
             let settle = |record: &mut Record, receipt: rpc::VerifiedReceipt| -> Result<()> {
                 let confirmed = receipt.status == OperationStatus::Confirmed;
@@ -342,23 +505,18 @@ pub fn wallet_step(
             let owner_signed =
                 provider.read_owner_signed(&server::owner_packet(&unsigned)?, signed.as_bytes())?;
             let now = clock()?;
-            // Retained as sent before it leaves this client, so a lost reply never frees it.
-            record.steps[index].submitted = true;
-            store.save(id, &record)?;
-            allowit_core::client::progress::report(
-                "Sending the signed owner transaction to the network",
-            );
-            if let Err(refused) = provider.broadcast_owner(&owner_signed, Some(&installation), now)
+            // The rail's checks before a send. A refusal here sends nothing.
+            if let Err(refused) =
+                provider.validate_owner_signed(&owner_signed, Some(&installation), now)
             {
-                // An error means that nothing of this send is pending. The rail's refusal of a
-                // step at or past its send cutoff is final: this client never sends the step
-                // again.
+                // The refusal of a step at or past its send cutoff is final: this client never
+                // sends the step again.
                 let expired = refused.api_code.as_deref()
                     == Some(crate::host::runtime::OWNER_TRANSACTION_EXPIRED);
                 if !sent_before {
-                    // No earlier send exists either: the step never left this client and is
-                    // dropped. A new step is built from the ledger, in this run when the
-                    // dropped one was past its cutoff, and in the next run otherwise.
+                    // No run ever sent the step: it never left this client and is dropped. A
+                    // new step is built from the ledger, in this run when the dropped one was
+                    // past its cutoff, and in the next run otherwise.
                     record.steps.remove(index);
                     store.save(id, &record)?;
                     if expired {
@@ -381,6 +539,25 @@ pub fn wallet_step(
                 store.save(id, &record)?;
                 continue;
             }
+            // Retained as sent before it leaves this client, so a lost reply never frees it.
+            record.steps[index].submitted = true;
+            store.save(id, &record)?;
+            allowit_core::client::progress::report(
+                "Sending the signed owner transaction to the network",
+            );
+            // An error of the send leaves the bytes retained as possibly sent: the endpoint
+            // took them, and its rejection does not prove that the network will never apply
+            // them. The same request ID sends them again or, past their cutoff, asks the
+            // network's proof.
+            provider
+                .broadcast_owner(&owner_signed, Some(&installation), now)
+                .map_err(|mut refused| {
+                    refused.message = format!(
+                        "{}. The signed step stays retained: run the same request ID again.",
+                        refused.message.trim_end_matches('.')
+                    );
+                    refused
+                })?;
             allowit_core::client::progress::report("Waiting for the network to confirm");
             let mut settled = false;
             for attempt in 0..poll.attempts.max(1) {
@@ -415,44 +592,17 @@ pub fn wallet_step(
                 "The RPC endpoint has not reached the ledger of the last owner step. Nothing else was signed: run the same request ID again.",
             ));
         }
-        let Some(next) = remaining(&provider, rpc, &record, &action, &installation, now)? else {
+        allowit_core::client::progress::report("Reading the wallet from the network");
+        let Some(planned) = plan(&provider, rpc, &record, &action, &installation, now)? else {
             record.complete = true;
             store.save(id, &record)?;
             break;
         };
-        if record.steps.len() >= MAX_STEPS {
-            return Err(Error::config(
-                "The return of funds needs more transactions than one owner action sends. Run it again under a new request ID.",
-            ));
-        }
         let source = read(rpc::get_account(rpc, &c.owner))?;
-        allowit_core::client::progress::report("Building the owner transaction from the network");
-        let prepared = match next {
-            Next::Close => provider.prepare_close(&installation, u64::from(max_fee), now),
-            Next::Step(prepare) => {
-                provider.prepare_owner(&installation, prepare, u64::from(max_fee), now)
-            }
-        };
-        let prepared = match prepared {
-            Ok(prepared) => prepared,
-            // A return of everything is done when the wallet holds nothing more to return.
-            Err(refused)
-                if matches!(action, StepAction::Withdraw { units: None, .. })
-                    && provider.problem(&refused).code == NOTHING_TO_RETURN =>
-            {
-                record.complete = true;
-                store.save(id, &record)?;
-                break;
-            }
-            Err(refused) => return Err(refused),
-        };
-        let unsigned = server::owner_transaction(&prepared)?;
-        let fee = server::declared_fee(&unsigned.transaction_xdr)?;
-        if fee > max_fee {
-            return Err(Error::usage(format!(
-                "The fee limit is below the fee of {fee} stroops of this owner step"
-            )));
-        }
+        let unsigned = server::owner_transaction(&planned.packet)?;
+        of_this_action(&record, &action, &unsigned)?;
+        // The owner confirms what this transaction does before the key signs it.
+        confirm(&planned.statement)?;
         // The owner's key signs the hash of the transaction that this client built. The
         // signature is checked under the owner's key and under the transaction's source, so
         // the source is the owner's account.

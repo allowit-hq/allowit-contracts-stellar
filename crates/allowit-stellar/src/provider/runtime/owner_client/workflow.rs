@@ -4,7 +4,7 @@ use super::*;
 use allowit_core::client::store::Store;
 use native::owner_intent::{self, ExpectedOwnerIntent, OwnerAction, OwnerLimits, OwnerTransaction};
 use native::{OperationStatus, WalletConfig, WalletRoute, rpc};
-pub use step::{StepAction, StepCapabilities, wallet_step};
+pub(crate) use step::{StepAction, StepCapabilities, wallet_step};
 
 /// The server's code for a Native draft whose wallet account the owner's setup creates first.
 const WALLET_SETUP_REQUIRED: &str = "wallet_setup_required";

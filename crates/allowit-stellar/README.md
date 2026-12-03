@@ -511,18 +511,24 @@ functions, every param) and what the wallet kind enforces.
 `OwnerProvider::wallet_step` runs one owner step on an installed wallet without the server: pause, resume, a return
 of funds (a stated amount, or every spendable amount) or the close of a wallet account. The owner's client builds
 the step from the owner's document and the owner's RPC endpoint with the builders of
-`RuntimeProvider::prepare_owner`, the owner's key signs the transaction's hash, and the client sends the
-transaction and reads its receipt on that endpoint. It asks the server nothing and signs in to nothing, so the
+`RuntimeProvider::prepare_owner`. Before the key signs, the client states each transaction to the caller's
+`confirm` function in the rail's words: the network and the wallet, the agent that a pause removes or a resume
+adds (with the server of a wallet account), the amount and the owner who receives it. A refusal signs nothing and
+keeps nothing. Then the owner's key signs the transaction's hash, and the client sends the transaction and reads
+its receipt on that endpoint. It asks the server nothing and signs in to nothing, so the
 owner stops the agent and takes the funds back while the server does not answer. A step whose result the ledger
 already shows signs nothing. The declared fee of each transaction is at most the caller's fee limit. A return of
-everything from a policy wallet of another asset than XLM is two transactions: the asset, then the XLM that the
-wallet holds for its gas. A policy wallet does not close.
+everything from a wallet account is one payment of every spendable unit of the installed asset; the account
+stays with its reserve, which the close returns. A return of everything from a policy wallet of another asset than XLM is two transactions: the
+asset, then the XLM that the wallet holds for its gas. One request ID returns each of them at most once. A
+policy wallet does not close.
 
 The step keeps its record under its request ID in the caller's store, as every owner workflow, and
 `OwnerProvider::status` reads its receipts. Only a signed transaction is kept: a run that stopped before the
 signature builds the step again from the ledger. A run sends the kept bytes again and signs no other transaction
-while they can apply. It drops them when the network rejected them and no earlier send exists, or when they are
-past their time bound and either never left the client or the network proves that they never applied
+while they can apply. A kept transaction must be one of the request's action within its fee limit. A send that
+the endpoint rejects keeps its bytes. The client drops them only when they are past their time bound and either
+never left the client or the network proves that they never applied
 (`rpc::owner_transaction_lapsed`). A transaction that the ledger included and failed is the refusal
 `owner_transaction_failed`, with its receipt kept.
 

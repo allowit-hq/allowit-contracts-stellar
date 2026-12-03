@@ -24,6 +24,7 @@ pub struct Sent {
     /// The ledger that included it.
     pub ledger: u32,
 }
+#[derive(Clone)]
 struct State {
     owner: native::AccountState,
     /// The wallet account, or `None` once its owner closed it.
@@ -154,14 +155,17 @@ impl WalletReplay {
         let c = &self.base.config;
         let hash = rpc::signed_transaction_hash(&c.network, signed)?;
         let id = native::hex(&hash);
-        let mut state = self.state.lock().unwrap();
-        if state.sent.iter().any(|sent| sent.hash == id) {
+        let mut ledger = self.state.lock().unwrap();
+        if ledger.sent.iter().any(|sent| sent.hash == id) {
             return Ok(json!({"status":"DUPLICATE","hash":id}));
         }
         let rejected = || Ok(json!({"status":"ERROR","hash":id,"errorResultXdr":Value::Null}));
-        if std::mem::take(&mut state.reject) {
+        if std::mem::take(&mut ledger.reject) {
             return rejected();
         }
+        // The transaction applies as a whole or not at all: its operations change a copy, which
+        // replaces the ledger's state only when every one of them applied.
+        let mut state = ledger.clone();
         let x::TransactionEnvelope::Tx(envelope) = native::read(signed)? else {
             return rejected();
         };
@@ -242,13 +246,15 @@ impl WalletReplay {
         }
         state.owner.sequence += 1;
         state.ledger += 1;
-        let ledger = state.ledger;
+        let included = state.ledger;
         state.sent.push(Sent {
             hash: id.clone(),
             signed: signed.into(),
-            ledger,
+            ledger: included,
         });
-        if std::mem::take(&mut state.lose_reply) {
+        let lost = std::mem::take(&mut state.lose_reply);
+        *ledger = state;
+        if lost {
             return Err("lost native reply".into());
         }
         Ok(json!({"status":"PENDING","hash":id}))

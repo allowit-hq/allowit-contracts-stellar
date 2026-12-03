@@ -470,7 +470,8 @@ impl OwnerProvider for Owner {
     /// One owner step on the installed wallet without the server: see
     /// [`workflow::wallet_step`]. The owner's document, the owner's key and the configured
     /// server key are checked against each other first, as for every owner command; no sign-in
-    /// and no other request reaches the server.
+    /// and no other request reaches the server. The owner confirms each transaction in the
+    /// rail's words before the key signs it.
     fn wallet_step(&self, cx: &Context<'_>, r: owner::WalletStep<'_>) -> Result<serde_json::Value> {
         let p = selected(r.document)?;
         check(cx, &p)?;
@@ -488,6 +489,7 @@ impl OwnerProvider for Owner {
                 signer: &super::OwnerSignerRef(cx.signer),
                 clock: cx.clock,
                 poll: super::runtime::Poll::default(),
+                confirm: r.confirm,
             },
             &p,
             r.request_id,

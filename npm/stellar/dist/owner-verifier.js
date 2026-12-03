@@ -1,5 +1,5 @@
 const inputLimit = 512 * 1024;
-const verifierHash = 'd87ee952139fd2b79dac7eed554334add14ec08ee75a807c1f7e72526cf2dd60';
+const verifierHash = '1c4369df26bc8dc4eee80aa0d53f70b3a6680e9e0d7c7227e68d4b0a12bd451f';
 let verifier;
 async function loadVerifier() {
     const response = await fetch(new URL('./owner-verifier.wasm', import.meta.url));
