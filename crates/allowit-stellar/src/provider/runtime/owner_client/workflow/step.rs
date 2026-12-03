@@ -101,12 +101,23 @@ fn decimal(units: i128) -> String {
 }
 
 /// The check of a transaction of this record's action, fresh or retained: the rail names it as
-/// a transaction of the action, and it declares a fee within the record's fee limit.
+/// a transaction of the action, a `set_pause` call of a contract wallet sets the flag that the
+/// action asks, and the transaction declares a fee within the record's fee limit.
 fn of_this_action(record: &Record, action: &StepAction, unsigned: &OwnerTransaction) -> Result<()> {
-    if !action.names(&record.selection.config.route, &unsigned.action) {
-        return Err(Error::config(
-            "The owner transaction is no transaction of this owner action",
-        ));
+    let route = &record.selection.config.route;
+    let other = || Error::config("The owner transaction is no transaction of this owner action");
+    if !action.names(route, &unsigned.action) {
+        return Err(other());
+    }
+    let flag = match action {
+        StepAction::Pause => Some(true),
+        StepAction::Resume => Some(false),
+        _ => None,
+    };
+    if let (WalletRoute::PolicyWallet, Some(flag)) = (route, flag)
+        && first_argument(&unsigned.transaction_xdr)? != stellar_xdr::ScVal::Bool(flag)
+    {
+        return Err(other());
     }
     let fee = server::declared_fee(&unsigned.transaction_xdr)?;
     if fee > record.max_fee_stroops {
@@ -164,13 +175,12 @@ fn paused(rpc: &dyn rpc::Rpc, c: &WalletConfig, now: u64) -> Result<bool> {
     )
 }
 
-/// The token that a retained `recover` call of a contract wallet returns: its first argument.
-fn recovered_token(step: &RetainedStep) -> Result<String> {
-    use stellar_xdr::{HostFunction, OperationBody, ScVal, TransactionEnvelope};
-    let unknown = || Error::config("Retained owner step is no return of a contract wallet");
-    let TransactionEnvelope::Tx(envelope) = read(native::read::<TransactionEnvelope>(
-        &step.packet.transaction_xdr,
-    ))?
+/// The first argument of the one contract call of an owner transaction of a contract wallet.
+fn first_argument(transaction_xdr: &str) -> Result<stellar_xdr::ScVal> {
+    use stellar_xdr::{HostFunction, OperationBody, TransactionEnvelope};
+    let unknown = || Error::config("The owner transaction is no call of a contract wallet");
+    let TransactionEnvelope::Tx(envelope) =
+        read(native::read::<TransactionEnvelope>(transaction_xdr))?
     else {
         return Err(unknown());
     };
@@ -183,9 +193,16 @@ fn recovered_token(step: &RetainedStep) -> Result<String> {
     let HostFunction::InvokeContract(call) = &invoke.host_function else {
         return Err(unknown());
     };
-    match call.args.first() {
-        Some(ScVal::Address(token)) => read(native::address_text(token)),
-        _ => Err(unknown()),
+    call.args.first().cloned().ok_or_else(unknown)
+}
+
+/// The token that a retained `recover` call of a contract wallet returns: its first argument.
+fn recovered_token(step: &RetainedStep) -> Result<String> {
+    match first_argument(&step.packet.transaction_xdr)? {
+        stellar_xdr::ScVal::Address(token) => read(native::address_text(&token)),
+        _ => Err(Error::config(
+            "Retained owner step is no return of a contract wallet",
+        )),
     }
 }
 
@@ -309,10 +326,7 @@ fn plan(
             )
         }
         StepAction::Withdraw { units: None } => {
-            let xlm = read(native::sac_address(
-                &c.network,
-                &stellar_xdr::Asset::Native,
-            ))?;
+            let xlm = read(native::sac_address(&c.network, &stellar_xdr::Asset::Native))?;
             let mut tokens = vec![(&c.asset, c.asset_symbol.as_str())];
             if c.asset != xlm {
                 tokens.push((&xlm, "XLM"));

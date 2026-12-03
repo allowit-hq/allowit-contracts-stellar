@@ -887,6 +887,19 @@ fn the_owner_stops_a_contract_wallet_and_takes_the_funds_back_with_no_server() {
             [stellar_xdr::ScVal::Bool(true), stellar_xdr::ScVal::U32(2)]
         );
     }
+    // The retained call sets the pause flag: it is a transaction of the pause and none of the
+    // resume, which is the same function with the other flag.
+    {
+        let record: Record = store.load("stop-0001").unwrap().unwrap();
+        let call = packet(&record.steps[0].packet).unwrap();
+        of_this_action(&record, &StepAction::Pause, &call).unwrap();
+        assert_eq!(
+            of_this_action(&record, &StepAction::Resume, &call)
+                .unwrap_err()
+                .message,
+            "The owner transaction is no transaction of this owner action"
+        );
+    }
     // A paused wallet takes no second pause: nothing is signed.
     assert!(
         run("stop-0002", StepAction::Pause)
