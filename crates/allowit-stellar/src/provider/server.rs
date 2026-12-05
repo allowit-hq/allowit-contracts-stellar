@@ -1009,8 +1009,11 @@ impl Provider {
             .map_err(uncertain_read)?;
         match reply["passphrase"].as_str() {
             Some(served) if served == expected => Ok(()),
-            Some(_) => Err(Error::config("Runtime transport network differs")),
-            None => Err(Error::uncertain(
+            Some(served) if !served.is_empty() => {
+                Err(Error::config("Runtime transport network differs"))
+            }
+            // No passphrase, or an empty one, names no network.
+            _ => Err(Error::uncertain(
                 "The runtime transport named no network; the read decides nothing",
             )),
         }
@@ -4292,8 +4295,8 @@ mod keypair_wallet_owner_tests {
             );
         }
         assert_eq!(*calls.3.lock().unwrap(), ["getNetwork", "getNetwork"]);
-        /// An endpoint whose `getNetwork` reply names no network.
-        struct Unnamed;
+        /// An endpoint whose `getNetwork` reply is `0`.
+        struct Unnamed(serde_json::Value);
         impl rpc::Rpc for Unnamed {
             fn call(
                 &self,
@@ -4301,18 +4304,25 @@ mod keypair_wallet_owner_tests {
                 _: serde_json::Value,
             ) -> native::Result<serde_json::Value> {
                 match method {
-                    "getNetwork" => Ok(serde_json::json!({})),
+                    "getNetwork" => Ok(self.0.clone()),
                     _ => Err(format!("Unexpected call {method}")),
                 }
             }
         }
         // A reply that names no network establishes none: an uncertain error, and no account is
         // read.
-        let unnamed = Provider::from_rpc(&c.network, Arc::new(Unnamed));
-        assert_eq!(
-            unnamed.wallet_closed(&installation, 100).unwrap_err().code,
-            Error::uncertain("").code
-        );
+        for names_none in [
+            serde_json::json!({}),
+            serde_json::json!({"passphrase": ""}),
+            serde_json::json!({"passphrase": 7}),
+        ] {
+            let unnamed = Provider::from_rpc(&c.network, Arc::new(Unnamed(names_none.clone())));
+            assert_eq!(
+                unnamed.wallet_closed(&installation, 100).unwrap_err().code,
+                Error::uncertain("").code,
+                "{names_none}"
+            );
+        }
         // The same for the wallet's resources and for every owner step that is prepared from the
         // wallet's state, the close among them.
         for refused in [
