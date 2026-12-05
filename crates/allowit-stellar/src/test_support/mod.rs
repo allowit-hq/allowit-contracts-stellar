@@ -1,6 +1,7 @@
 //! Deterministic native protocol fixtures for consumer integration tests.
 //! This optional module is not a production signing or network API.
 pub mod owner;
+pub mod replay;
 use crate::workflow::*;
 use crate::{
     self as sdk, AccountSigner, AccountState, PROFILE, SignedOperation, TrustedState, WalletConfig,
