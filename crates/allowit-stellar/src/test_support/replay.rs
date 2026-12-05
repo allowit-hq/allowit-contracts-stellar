@@ -287,11 +287,11 @@ impl rpc::Rpc for WalletReplay {
                         reply
                     }
                     None => {
-                        let mut reply = json!({"status":"NOT_FOUND","latestLedger":state.ledger,"oldestLedger":1});
-                        if let Some(time) = state.close_time {
-                            reply["latestLedgerCloseTime"] = json!(time.to_string());
-                        }
-                        reply
+                        // The network states the close time of its latest ledger in every
+                        // lookup. A ledger whose close time the test did not set closed at 0:
+                        // after no time bound.
+                        json!({"status":"NOT_FOUND","latestLedger":state.ledger,"oldestLedger":1,
+                            "latestLedgerCloseTime": state.close_time.unwrap_or(0).to_string()})
                     }
                 })
             }

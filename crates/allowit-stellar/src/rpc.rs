@@ -1003,18 +1003,84 @@ pub fn status_by_hash(
     let v = rpc.call("getTransaction", json!({"hash":hex(transaction_hash)}))?;
     verify_settlement(&v, network, transaction_hash)
 }
-/// Whether the owner transaction with hash `hash` lapsed: it never applied and can no longer
-/// apply. The server prepared it at ledger `since`, with the time bound `expires_at`. The proof
-/// is one `getTransaction` reply: no record of the hash, a searched history that holds `since`,
-/// and a ledger that closed after the time bound. `false` means not proven.
-pub fn owner_transaction_lapsed(
+/// What the network shows of the end of a sent owner step whose receipt it does not hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepEnd {
+    /// The step never applied and can no longer apply: the sequence proof. A ledger closed after
+    /// the step's time bound, and at that ledger or a later one the source account's sequence
+    /// number is below the step's. An owner step carries a time bound and no other precondition,
+    /// so it applies only at the account's number plus one: it did not apply, and the bound
+    /// keeps it from applying.
+    Lapsed,
+    /// The source account's sequence number is at or above the step's at `ledger`, or the account
+    /// is gone from the network there: the step can no longer apply. The account does not say
+    /// whether the step took the number or another transaction did.
+    NumberUsed { ledger: u32 },
+    /// The number was used (the caller's `used_at`), and a lookup at that ledger or a later one
+    /// holds no record of the step: the step can no longer apply, and its result was not read.
+    Ended,
+    /// The network holds a record of the step: its receipt answers.
+    Recorded,
+    /// Nothing is proven: no ledger closed after the time bound yet, or the step has another
+    /// precondition than a time bound.
+    Open,
+}
+/// A reply of the account read names a ledger before the head whose close time was read: the
+/// sequence proof needs the account at that head or after it, so the reply decides nothing.
+pub const STEP_END_TRAILS: &str = "The network answered the read of the step's source account from a ledger before the head that it gave for the step. The read decides nothing; read again.";
+/// The end of the sent owner step `original`, without its receipt ([`StepEnd`]). `used_at` is
+/// the ledger of an earlier read that showed the step's number used, if the caller holds one.
+///
+/// Two reads, each its own reply. The lookup of the step's hash gives the endpoint's latest
+/// ledger and its close time. The read of the source account gives the account's sequence number
+/// at the reply's own ledger, which must be at or after that latest ledger: close times do not
+/// go back, so that ledger also closed after the time bound, and the account's reply alone
+/// decides the number. A reply of an earlier ledger is an error, and so is a lookup without its
+/// ledger or its close time.
+pub fn owner_step_end(
     rpc: &dyn Rpc,
-    hash: &[u8; 32],
-    expires_at: u64,
-    since: u64,
-) -> Result<bool> {
-    let reply = rpc.call("getTransaction", json!({ "hash": hex(hash) }))?;
-    Ok(owner_never_applied(&reply, &hex(hash), expires_at, since))
+    original: &owner_intent::OwnerTransaction,
+    used_at: Option<u32>,
+) -> Result<StepEnd> {
+    let TransactionEnvelope::Tx(envelope) = read(&original.transaction_xdr)? else {
+        return Err("Expected an unsigned v1 owner transaction".into());
+    };
+    let Preconditions::Time(_) = envelope.tx.cond else {
+        return Ok(StepEnd::Open);
+    };
+    let source = match &envelope.tx.source_account {
+        MuxedAccount::Ed25519(Uint256(key)) => ed25519::PublicKey(*key).to_string(),
+        MuxedAccount::MuxedEd25519(muxed) => ed25519::PublicKey(muxed.ed25519.0).to_string(),
+    };
+    let number = envelope.tx.seq_num.0;
+    let lookup = rpc.call(
+        "getTransaction",
+        json!({ "hash": hex(&original.transaction_hash) }),
+    )?;
+    if lookup["status"] != "NOT_FOUND" {
+        return Ok(StepEnd::Recorded);
+    }
+    let head = owner_observation::ledger(&lookup["latestLedger"])?;
+    let closed = lookup["latestLedgerCloseTime"]
+        .as_u64()
+        .or_else(|| lookup["latestLedgerCloseTime"].as_str()?.parse().ok())
+        .ok_or("Missing close time of the latest ledger")?;
+    if used_at.is_some_and(|used| head >= used) {
+        return Ok(StepEnd::Ended);
+    }
+    if closed <= original.expires_at {
+        return Ok(StepEnd::Open);
+    }
+    let (ledger, account) = account_at(rpc, &source)?;
+    if ledger < head {
+        return Err(STEP_END_TRAILS.into());
+    }
+    Ok(match account {
+        Some(account) if account.sequence < number => StepEnd::Lapsed,
+        // A number at or above the step's, or no account: this ledger closed after the time
+        // bound, so the step can no longer apply, and the read does not say whether it did.
+        Some(_) | None => StepEnd::NumberUsed { ledger },
+    })
 }
 /// The network's minimum lifetime of a persistent entry, in ledgers: the lifetime of code that
 /// an upload creates, and the lifetime to which a renewal extends shared code.
@@ -1038,24 +1104,6 @@ pub fn minimum_persistent_lifetime(rpc: &dyn Rpc) -> Result<u32> {
         return Err("The network names no persistent lifetime".into());
     }
     Ok(settings.min_persistent_ttl)
-}
-/// Whether a `getTransaction` reply proves that the transaction with this hash never applied and
-/// can no longer apply: see [`owner_transaction_lapsed`].
-fn owner_never_applied(reply: &Value, hash: &str, expires_at: u64, since: u64) -> bool {
-    let number = |key: &str| {
-        reply[key]
-            .as_u64()
-            .or_else(|| reply[key].as_str()?.parse().ok())
-    };
-    // The searched history is ledgers `oldest..=latest`, and it must contain `since`.
-    let covered = matches!(
-        (number("oldestLedger"), number("latestLedger")),
-        (Some(oldest), Some(latest)) if 0 < oldest && oldest <= since && since <= latest
-    );
-    covered
-        && reply["status"] == "NOT_FOUND"
-        && (reply["txHash"].is_null() || reply["txHash"] == hash)
-        && number("latestLedgerCloseTime").is_some_and(|closed| closed > expires_at)
 }
 /// Whether the policy wallet operation `p` lapsed: it can no longer execute, and the network's
 /// history holds no execution of it. A ledger closed at or after its signed `expires_at`, and the
@@ -2810,71 +2858,253 @@ mod owner_read_tests {
     }
 }
 #[cfg(test)]
-mod owner_lapse_tests {
+mod owner_step_end_tests {
     use super::*;
+    use std::sync::Mutex;
 
-    const HASH: &str = "ab";
-    fn reply(status: &str, oldest: u64, latest: u64, closed: u64) -> Value {
-        json!({"status":status,"oldestLedger":oldest,"latestLedger":latest,"latestLedgerCloseTime":closed.to_string()})
+    const OWNER: [u8; 32] = [7; 32];
+    /// An unsigned owner step of the account `OWNER` with sequence number 42, valid until 1,000.
+    fn step(cond: Preconditions) -> owner_intent::OwnerTransaction {
+        let tx = Transaction {
+            source_account: MuxedAccount::Ed25519(Uint256(OWNER)),
+            fee: 100,
+            seq_num: SequenceNumber(42),
+            cond,
+            memo: Memo::None,
+            operations: Default::default(),
+            ext: TransactionExt::V0,
+        };
+        let envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
+            tx,
+            signatures: Default::default(),
+        });
+        owner_intent::OwnerTransaction {
+            network: "stellar:testnet".into(),
+            action: "pause".into(),
+            transaction_xdr: xdr(&envelope).unwrap(),
+            transaction_hash: [0xab; 32],
+            expires_at: 1_000,
+        }
     }
-
-    /// A sent owner step past its time bound with no ledger record lapsed, so the owner signs a
-    /// new step. The proof needs history from the prepared ledger `since` onward.
-    #[test]
-    fn a_lost_owner_send_lapses_only_when_history_covers_its_prepared_ledger() {
-        let (expires_at, since) = (1_000, 500);
-        let lapsed = |reply: &Value| owner_never_applied(reply, HASH, expires_at, since);
-        assert!(lapsed(&reply("NOT_FOUND", 400, 900, 1_001)));
-        assert!(lapsed(&reply("NOT_FOUND", 500, 500, 1_001)));
-        // The history starts after the prepared ledger: an earlier inclusion could be missing.
-        assert!(!lapsed(&reply("NOT_FOUND", 501, 900, 1_001)));
-        // The endpoint has not reached the prepared ledger.
-        assert!(!lapsed(&reply("NOT_FOUND", 400, 499, 1_001)));
-        // No ledger closed after the time bound yet: the step can still apply.
-        assert!(!lapsed(&reply("NOT_FOUND", 400, 900, 1_000)));
-        // A ledger record, a reply without history bounds and a reply for another hash prove
-        // nothing.
-        assert!(!lapsed(&reply("SUCCESS", 400, 900, 1_001)));
-        assert!(!lapsed(&reply("FAILED", 400, 900, 1_001)));
-        assert!(!lapsed(
-            &json!({"status":"NOT_FOUND","latestLedgerCloseTime":"1001"})
-        ));
-        assert!(!lapsed(&reply("NOT_FOUND", 0, 900, 1_001)));
-        let mut other = reply("NOT_FOUND", 400, 900, 1_001);
-        other["txHash"] = json!("cd");
-        assert!(!lapsed(&other));
-        other["txHash"] = json!(HASH);
-        assert!(lapsed(&other));
+    fn bounded() -> owner_intent::OwnerTransaction {
+        step(Preconditions::Time(TimeBounds {
+            min_time: TimePoint(0),
+            max_time: TimePoint(1_000),
+        }))
     }
-
-    /// The proof reads the reply for the exact hash.
-    #[test]
-    fn the_owner_lapse_reads_the_transaction_of_its_hash() {
-        struct Reply(std::sync::Mutex<Vec<Value>>);
-        impl Rpc for Reply {
-            fn call(&self, method: &str, params: Value) -> Result<Value> {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .push(json!({"method": method, "params": params}));
-                Ok(
-                    json!({"status":"NOT_FOUND","oldestLedger":400,"latestLedger":900,"latestLedgerCloseTime":"1001"}),
-                )
+    /// The entry of the account `OWNER` with the sequence number `sequence`.
+    fn account(sequence: i64) -> Value {
+        let entry = LedgerEntryData::Account(AccountEntry {
+            account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(OWNER))),
+            balance: 1,
+            seq_num: SequenceNumber(sequence),
+            num_sub_entries: 0,
+            inflation_dest: None,
+            flags: 0,
+            home_domain: Default::default(),
+            thresholds: Thresholds([1, 0, 0, 0]),
+            signers: Default::default(),
+            ext: AccountEntryExt::V0,
+        });
+        json!({"xdr": xdr(&entry).unwrap()})
+    }
+    /// An endpoint with one reply for the lookup and one for the account read; it keeps the
+    /// name and the argument of every call.
+    struct Endpoint(Value, Value, Mutex<Vec<(String, Value)>>);
+    impl Rpc for Endpoint {
+        fn call(&self, method: &str, params: Value) -> Result<Value> {
+            self.2.lock().unwrap().push((method.into(), params));
+            match method {
+                "getTransaction" => Ok(self.0.clone()),
+                "getLedgerEntries" => Ok(self.1.clone()),
+                _ => Err(format!("Unexpected call {method}")),
             }
         }
-        let rpc = Reply(std::sync::Mutex::new(Vec::new()));
+    }
+    fn lookup(status: &str, latest: u64, closed: u64) -> Value {
+        json!({"status": status, "latestLedger": latest, "latestLedgerCloseTime": closed.to_string()})
+    }
+    fn entries(ledger: u64, sequence: Option<i64>) -> Value {
+        json!({"latestLedger": ledger, "entries": sequence.map(account).into_iter().collect::<Vec<_>>()})
+    }
+    fn end(lookup: Value, account: Value, used_at: Option<u32>) -> (Result<StepEnd>, Vec<String>) {
+        let endpoint = Endpoint(lookup, account, Mutex::new(Vec::new()));
+        let answer = owner_step_end(&endpoint, &bounded(), used_at);
+        let calls = endpoint
+            .2
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(m, _)| m.clone())
+            .collect();
+        (answer, calls)
+    }
+
+    /// The sequence proof (TASK-1313): a ledger closed after the step's bound, and the owner's
+    /// account at that ledger or after it has a sequence number below the step's. A used number
+    /// is no lapse; a ledger that did not close after the bound proves nothing; a read that
+    /// trails or fails is an error.
+    #[test]
+    fn a_step_lapsed_when_its_number_is_unused_after_its_bound() {
+        // The head 900 closed at 1,001, after the bound 1,000; the account at 900 has number 41,
+        // below the step's 42.
+        let (answer, calls) = end(
+            lookup("NOT_FOUND", 900, 1_001),
+            entries(900, Some(41)),
+            None,
+        );
+        assert_eq!(answer, Ok(StepEnd::Lapsed));
+        assert_eq!(calls, ["getTransaction", "getLedgerEntries"]);
+        // The account's reply may be of a later ledger than the head.
         assert_eq!(
-            owner_transaction_lapsed(&rpc, &[0xab; 32], 1_000, 500),
-            Ok(true)
+            end(lookup("NOT_FOUND", 900, 1_001), entries(905, Some(3)), None).0,
+            Ok(StepEnd::Lapsed)
+        );
+        // The number is used, by the step or by another transaction: no lapse.
+        for used in [42, 43, 1_000] {
+            assert_eq!(
+                end(
+                    lookup("NOT_FOUND", 900, 1_001),
+                    entries(901, Some(used)),
+                    None
+                )
+                .0,
+                Ok(StepEnd::NumberUsed { ledger: 901 }),
+                "{used}"
+            );
+        }
+        // No ledger closed after the bound: nothing is proven, and the account is not read.
+        for closed in [999, 1_000] {
+            let (answer, calls) = end(
+                lookup("NOT_FOUND", 900, closed),
+                entries(900, Some(41)),
+                None,
+            );
+            assert_eq!(answer, Ok(StepEnd::Open), "{closed}");
+            assert_eq!(calls, ["getTransaction"]);
+        }
+        // The network holds a record of the step: its receipt answers, and the proof is not
+        // tried.
+        for status in ["SUCCESS", "FAILED"] {
+            let (answer, calls) = end(lookup(status, 900, 1_001), entries(900, Some(41)), None);
+            assert_eq!(answer, Ok(StepEnd::Recorded), "{status}");
+            assert_eq!(calls, ["getTransaction"]);
+        }
+        // The account's reply is of a ledger before the head whose close time was read.
+        assert_eq!(
+            end(
+                lookup("NOT_FOUND", 900, 1_001),
+                entries(899, Some(41)),
+                None
+            )
+            .0,
+            Err(STEP_END_TRAILS.into())
+        );
+        // A lookup without its ledger or its close time, and an account reply without its
+        // ledger, are failed reads.
+        for broken in [
+            json!({"status": "NOT_FOUND", "latestLedgerCloseTime": "1001"}),
+            json!({"status": "NOT_FOUND", "latestLedger": 900}),
+            json!({"status": "NOT_FOUND", "latestLedger": 0, "latestLedgerCloseTime": "1001"}),
+        ] {
+            assert!(
+                end(broken.clone(), entries(900, Some(41)), None).0.is_err(),
+                "{broken}"
+            );
+        }
+        assert!(
+            end(
+                lookup("NOT_FOUND", 900, 1_001),
+                json!({"entries": []}),
+                None
+            )
+            .0
+            .is_err()
+        );
+        // The source account is gone from the network at a ledger that closed after the time
+        // bound: the step can no longer apply, and the read does not say whether it applied. It
+        // takes the path of a used number; no lapse is claimed.
+        assert_eq!(
+            end(lookup("NOT_FOUND", 900, 1_001), entries(900, None), None).0,
+            Ok(StepEnd::NumberUsed { ledger: 900 })
+        );
+        // Before a ledger closed after the bound, an absent account proves nothing either.
+        assert_eq!(
+            end(lookup("NOT_FOUND", 900, 1_000), entries(900, None), None).0,
+            Ok(StepEnd::Open)
+        );
+    }
+    /// A step whose number an earlier read showed used ends without a result when a lookup at
+    /// that read's ledger or after it holds no record of the step. A lookup of an earlier ledger
+    /// does not end it.
+    #[test]
+    fn a_step_whose_number_is_used_ends_when_a_later_lookup_holds_no_record() {
+        let (answer, calls) = end(
+            lookup("NOT_FOUND", 901, 1_001),
+            entries(901, Some(42)),
+            Some(901),
+        );
+        assert_eq!(answer, Ok(StepEnd::Ended));
+        assert_eq!(calls, ["getTransaction"]);
+        assert_eq!(
+            end(
+                lookup("NOT_FOUND", 950, 1_001),
+                entries(950, Some(42)),
+                Some(901)
+            )
+            .0,
+            Ok(StepEnd::Ended)
+        );
+        // The lookup trails the read that showed the number used: the number is read again.
+        assert_eq!(
+            end(
+                lookup("NOT_FOUND", 900, 1_001),
+                entries(902, Some(42)),
+                Some(901)
+            )
+            .0,
+            Ok(StepEnd::NumberUsed { ledger: 902 })
+        );
+        // A record of the step is its receipt's to answer.
+        assert_eq!(
+            end(
+                lookup("SUCCESS", 950, 1_001),
+                entries(950, Some(42)),
+                Some(901)
+            )
+            .0,
+            Ok(StepEnd::Recorded)
+        );
+    }
+    /// A step with another precondition than a time bound can apply at another number: the
+    /// sequence proof does not hold for it, and nothing is read.
+    #[test]
+    fn a_step_without_a_plain_time_bound_proves_nothing() {
+        let endpoint = Endpoint(
+            lookup("NOT_FOUND", 900, 1_001),
+            entries(900, Some(41)),
+            Mutex::new(Vec::new()),
         );
         assert_eq!(
-            owner_transaction_lapsed(&rpc, &[0xab; 32], 1_001, 500),
-            Ok(false)
+            owner_step_end(&endpoint, &step(Preconditions::None), None),
+            Ok(StepEnd::Open)
         );
-        let calls = rpc.0.lock().unwrap();
-        assert_eq!(
-            calls[0],
-            json!({"method":"getTransaction","params":{"hash": hex(&[0xab; 32])}})
+        assert!(endpoint.2.lock().unwrap().is_empty());
+    }
+    /// The lookup reads the step's own hash, and the account read the step's source account.
+    #[test]
+    fn the_proof_reads_the_steps_hash_and_its_source_account() {
+        let endpoint = Endpoint(
+            lookup("NOT_FOUND", 900, 1_001),
+            entries(900, Some(41)),
+            Mutex::new(Vec::new()),
         );
+        owner_step_end(&endpoint, &bounded(), None).unwrap();
+        let calls = endpoint.2.lock().unwrap();
+        assert_eq!(calls[0].1, json!({"hash": hex(&[0xab; 32])}));
+        let key = LedgerKey::Account(LedgerKeyAccount {
+            account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(OWNER))),
+        });
+        assert_eq!(calls[1].1, json!({"keys": [xdr(&key).unwrap()]}));
     }
 }

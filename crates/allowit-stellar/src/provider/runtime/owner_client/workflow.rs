@@ -931,6 +931,8 @@ impl OwnerClient {
                 struct Prepared {
                     policy_id: String,
                     step: Option<Step>,
+                    #[serde(default)]
+                    warnings: Value,
                 }
                 let (path, body) = match &record.work {
                     Work::Deploy {
@@ -976,6 +978,7 @@ impl OwnerClient {
                 if response.policy_id != selection.policy.id {
                     return Err(Error::config("Owner preparation selected another policy"));
                 }
+                report_warnings(&response.warnings);
                 let Some(step) = response.step else {
                     if !matches!(record.work, Work::Deploy { .. }) {
                         return Err(Error::uncertain(
@@ -1152,7 +1155,12 @@ impl OwnerClient {
                     clock()?,
                     true,
                 )
-                .map_err(submit_refusal)?;
+                .map_err(|refused| {
+                    // A refusal can carry the notices too, as the answer of a pending step.
+                    report_warnings(refusal_warnings(&refused));
+                    submit_refusal(refused)
+                })?;
+            report_warnings(&response["warnings"]);
             if response["transactionHash"] != native::hex(&hash)
                 || response["status"] != "confirmed"
             {
@@ -2416,6 +2424,32 @@ fn verify_original_signature(
     checked(native::signing::verify_digest(owner, hash, signature))
 }
 
+/// The notices about the wallet in a server reply (`warnings`), each as one line for the owner:
+/// the rail's own sentence of a risk, such as a wallet that expires soon. A notice refuses
+/// nothing, so a reply without readable notices gives none and no step waits on one.
+fn warning_lines(warnings: &Value) -> Vec<String> {
+    warnings
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|warning| warning["message"].as_str())
+        .filter(|message| !message.is_empty())
+        .map(|message| format!("Warning: {message}"))
+        .collect()
+}
+/// The notices that a refusal of the server carries in its details, or none.
+fn refusal_warnings(refused: &Error) -> &Value {
+    refused
+        .details
+        .as_ref()
+        .map_or(&Value::Null, |details| &details["warnings"])
+}
+/// Report the notices of a server reply to the owner ([`warning_lines`]).
+fn report_warnings(warnings: &Value) {
+    for line in warning_lines(warnings) {
+        allowit_core::client::progress::report(&line);
+    }
+}
 /// Whether the server states that it holds no approval to settle: it has none under this ID
 /// (404), or the approval expired. A server error leaves the outcome unknown whatever code it
 /// names, so it is no such statement.
@@ -2427,8 +2461,9 @@ fn approval_gone(error: &Error) -> bool {
 /// The error of a refused or unanswered owner request that changes state. A typed server answer
 /// keeps its code, status, text and details. An answer that leaves the outcome unknown is
 /// uncertain and names what to keep (`keep`): no answer and an untyped answer have only
-/// `unanswered`; a typed server error and a transaction that the server reports as still pending
-/// have the server's text.
+/// `unanswered`; a typed server error, a transaction that the server reports as still pending
+/// and one that it ended without a result (it can no longer apply, and the server did not read
+/// whether it applied) have the server's text.
 fn state_refusal(error: Error, unanswered: &str, keep: &str) -> Error {
     let unknown = error.code == Error::uncertain("").code;
     let kept = |error: Error| {
@@ -2440,7 +2475,7 @@ fn state_refusal(error: Error, unanswered: &str, keep: &str) -> Error {
     };
     match error.api_code.as_deref() {
         None => Error::uncertain(format!("{unanswered}; {keep}")),
-        Some("owner_transaction_pending") => kept(error),
+        Some("owner_transaction_pending" | "owner_transaction_ended") => kept(error),
         Some(_) if unknown => kept(error),
         // The server states that it sent nothing (`details.retry`), so a retry of the same
         // workflow is safe. The code without that statement is a refusal like any other.
@@ -2496,7 +2531,38 @@ mod submit_refusal_tests {
             assert_eq!(typed.api_code.as_deref(), Some(code));
             assert!(typed.message.contains("The owner transaction expired"));
         }
-        // A pending transaction is the one typed answer that stays uncertain.
+        // A transaction that the server ended without a result is uncertain too: the server
+        // did not read whether it applied.
+        let ended = submit_refusal(Error::refused(
+            409,
+            "owner_transaction_ended",
+            "The owner transaction can no longer apply, and its result was not read",
+        ));
+        assert_eq!((ended.code, ended.status), (5, Some(409)));
+        assert_eq!(ended.api_code.as_deref(), Some("owner_transaction_ended"));
+        assert!(ended.message.contains("its result was not read"));
+        assert!(ended.message.contains("resume this exact workflow ID"));
+        // The notices of a reply reach the owner as the rail wrote them; a reply without
+        // readable notices gives none.
+        assert_eq!(
+            warning_lines(&json!([
+                {"code":"wallet_expires_soon","message":"The wallet expires in 3 days","details":{"ledgersLeft":51840}},
+                {"code":"other"},
+                {"message":""},
+                "text",
+            ])),
+            ["Warning: The wallet expires in 3 days"]
+        );
+        for none in [Value::Null, json!({}), json!("soon"), json!([])] {
+            assert!(warning_lines(&none).is_empty(), "{none}");
+        }
+        // The answer of a pending step carries its notices in the details of the refusal.
+        let mut noticed = Error::refused(409, "owner_transaction_pending", "pending");
+        assert!(warning_lines(refusal_warnings(&noticed)).is_empty());
+        noticed.details =
+            Some(json!({"warnings":[{"code":"wallet_expires_soon","message":"Soon"}]}));
+        assert_eq!(warning_lines(refusal_warnings(&noticed)), ["Warning: Soon"]);
+        // A pending transaction is a typed answer that stays uncertain.
         let pending = submit_refusal(Error::refused(
             409,
             "owner_transaction_pending",
