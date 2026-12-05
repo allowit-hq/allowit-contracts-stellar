@@ -171,9 +171,10 @@ fn deploy_native(
 /// What the owner confirms before this rail signs `step` on `network`. A Native wallet is the
 /// agent's own account: its setup, alone or within a Native deployment, creates the account from
 /// the owner's account and funds it with the amount on top of the network's reserve and a fee
-/// float. A refill is a transfer from the owner to the wallet, and its question states the
-/// amount when it is one that the refill reads: a positive decimal of at most seven places. Any
-/// other text is not shown, and the refill refuses it before anything is signed. The amount of a
+/// float. A refill is a transfer from the owner to the wallet, and its question states every
+/// amount that the refill reads: a positive decimal of at most seven places. The refill reads
+/// "5." as 5, and the question shows it as "5". Any other text is not shown, and the refill
+/// refuses it before anything is signed, so the question and the refill agree. The amount of a
 /// setup is the text that the owner typed; the step itself refuses an amount that it cannot read
 /// before anything is signed.
 fn question(network: &str, step: owner::Question<'_>) -> Option<String> {
@@ -193,11 +194,12 @@ fn question(network: &str, step: owner::Question<'_>) -> Option<String> {
             funding(amount)
         )),
         owner::Question::Fund { amount } => Some(match workflow::amount_units(amount) {
-            // The refill reads "5." as 5; the question shows only a number that reads whole.
-            Ok(_) if !amount.ends_with('.') => format!(
-                "Transfer {amount} of the wallet's asset from the owner to the selected wallet"
+            // The refill reads "5." as 5: the question shows the number without the point.
+            Ok(_) => format!(
+                "Transfer {} of the wallet's asset from the owner to the selected wallet",
+                amount.strip_suffix('.').unwrap_or(amount)
             ),
-            _ => "Transfer this amount from the owner to the selected wallet".into(),
+            Err(_) => "Transfer this amount from the owner to the selected wallet".into(),
         }),
         _ => None,
     }
@@ -1062,12 +1064,35 @@ mod storage_boundary_tests {
             }),
             "Transfer 0.0000001 of the wallet's asset from the owner to the selected wallet"
         );
+        // The refill reads "5." as 5, and the question says 5.
+        assert_eq!(
+            asked(Question::Fund { amount: "5." }),
+            "Transfer 5 of the wallet's asset from the owner to the selected wallet"
+        );
+        // The question shows an amount exactly when the refill reads it.
+        for amount in [
+            "2.5",
+            "25",
+            "5.",
+            "0.0000001",
+            "007.5",
+            "",
+            ".",
+            "0",
+            "-1",
+            "1.2.3",
+        ] {
+            assert_eq!(
+                asked(Question::Fund { amount }).contains("this amount"),
+                workflow::amount_units(amount).is_err(),
+                "{amount}"
+            );
+        }
         // A text that the refill does not read as a positive amount is not shown.
         for unread in [
             "",
             ".",
             "0",
-            "5.",
             "-1",
             "2,5",
             "1.2.3",
