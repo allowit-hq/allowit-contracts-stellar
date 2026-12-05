@@ -175,6 +175,18 @@ fn paused(rpc: &dyn rpc::Rpc, c: &WalletConfig, now: u64) -> Result<bool> {
     )
 }
 
+/// Whether the owner's endpoint holds no account for the wallet now, on the wallet's own
+/// network. The owner's client keeps no ledger at which it knows the wallet, so this is not the
+/// dated read of [`RuntimeProvider::wallet_closed`]: it is the absence that a preparation on the
+/// same endpoint would meet, and the client signs and sends nothing on it.
+fn account_gone(provider: &server::Provider, rpc: &dyn rpc::Rpc, c: &WalletConfig) -> Result<bool> {
+    // An account that is absent from another network says nothing.
+    provider.current_height()?;
+    Ok(rpc::find_account(rpc, &c.wallet)
+        .map_err(crate::provider::failure)?
+        .is_none())
+}
+
 /// The first argument of the one contract call of an owner transaction of a contract wallet.
 fn first_argument(transaction_xdr: &str) -> Result<stellar_xdr::ScVal> {
     use stellar_xdr::{HostFunction, OperationBody, TransactionEnvelope};
@@ -242,7 +254,7 @@ fn plan(
     }
     // A wallet account that its owner closed is gone: its agent cannot pay and it holds nothing.
     // A contract wallet never closes.
-    if provider.wallet_closed(installation)? {
+    if account && account_gone(provider, rpc, c)? {
         return match action {
             StepAction::Pause | StepAction::Close | StepAction::Withdraw { units: None } => {
                 Ok(None)
