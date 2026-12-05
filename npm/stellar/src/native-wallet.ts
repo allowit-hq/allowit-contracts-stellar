@@ -162,14 +162,14 @@ export function nativeSetupTransaction(terms: NativeSetupTerms): Transaction {
  * with it, and `nativeSetupOf` builds the setup of given bytes again with it: bytes are a setup only when this
  * builder makes exactly them.
  */
-function buildSetup({network, owner, sequence, wallet, agent, server, funding, expiresAt, asset}: Omit<NativeSetupTerms, 'requestId'>, memo: Memo): Transaction {
+function buildSetup({network, owner, sequence, wallet, agent, server, funding, expiresAt, asset}: Omit<NativeSetupTerms, 'requestId'>, memo: Memo, fee = '100'): Transaction {
   const issued = issuedAsset(asset);
   roles(owner, wallet, agent, server);
   if (!/^[0-9]{1,19}$/.test(sequence)) throw new Error('The owner account sequence is invalid.');
   if (!Number.isSafeInteger(expiresAt) || expiresAt <= 0) throw new Error('The setup time bound is invalid.');
   const signer = (ed25519PublicKey: string, weight: number) => ({ed25519PublicKey, weight});
   const builder = new TransactionBuilder(new Account(owner, sequence), {
-    fee: '100', networkPassphrase: networkPassphrase(network), timebounds: {minTime: 0, maxTime: expiresAt}, memo,
+    fee, networkPassphrase: networkPassphrase(network), timebounds: {minTime: 0, maxTime: expiresAt}, memo,
   })
     .addOperation(Operation.createAccount({destination: wallet, startingBalance: decimal(walletStartingBalance(funding, issued !== null))}));
   if (issued) {
@@ -193,7 +193,9 @@ function buildSetup({network, owner, sequence, wallet, agent, server, funding, e
  * setup only when the setup builder makes exactly them from what was read: the same operations in the same encoding,
  * the same fee, sequence, memo and time bound, and nothing else. So a transaction that lacks an operation, adds
  * another, names another signer weight, threshold, source, destination, asset or balance, bids another fee or
- * carries another condition or extension is no setup.
+ * carries another condition or extension is no setup. `recorded` reads a setup that the ledger holds: another host of
+ * the rail builds the same setup with the fee that its owner chose, so the builder then takes the fee of the bytes,
+ * the same for each operation and no less than the network's base fee.
  */
 export interface NativeSetupFacts {owner: string; wallet: string; agent: string; server: string;
   /** The XLM that the owner's account sends at the creation, in stroops. */
@@ -202,7 +204,7 @@ export interface NativeSetupFacts {owner: string; wallet: string; agent: string;
   asset: NativeWalletAsset;
   /** The owner's funding for the agent's payments, in base units of `asset`. */
   funding: bigint}
-export function nativeSetupOf(payload: string, network: string): NativeSetupFacts | null {
+export function nativeSetupOf(payload: string, network: string, recorded = false): NativeSetupFacts | null {
   let tx: Transaction;
   try {
     const parsed = TransactionBuilder.fromXDR(payload, networkPassphrase(network));
@@ -252,8 +254,22 @@ export function nativeSetupOf(payload: string, network: string): NativeSetupFact
   try {
     const sequence = BigInt(tx.sequence) - 1n, expiresAt = Number(tx.timeBounds?.maxTime);
     if (sequence < 0n || tx.memo.type !== 'hash') return null;
-    const rebuilt = buildSetup({network, owner, sequence: sequence.toString(), wallet, agent, server, funding: facts.funding, expiresAt, asset: facts.asset}, tx.memo);
+    const paid = BigInt(tx.fee), count = BigInt(tx.operations.length);
+    if (recorded && (paid % count !== 0n || paid / count < 100n)) return null;
+    const rebuilt = buildSetup({network, owner, sequence: sequence.toString(), wallet, agent, server, funding: facts.funding, expiresAt, asset: facts.asset}, tx.memo,
+      recorded ? (paid / count).toString() : '100');
     return hex(rebuilt.hash()) === hex(tx.hash()) ? facts : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The time bound of a transaction of this network, a Unix time: the ledger applies its bytes until then. Null without one. */
+export function validUntilOf(payload: string, network: string): number | null {
+  try {
+    const tx = TransactionBuilder.fromXDR(payload, networkPassphrase(network));
+    const until = 'innerTransaction' in tx ? NaN : Number(tx.timeBounds?.maxTime);
+    return Number.isSafeInteger(until) && until > 0 ? until : null;
   } catch {
     return null;
   }
@@ -416,13 +432,32 @@ export async function prepareNativeSetup({network, owner, agent, server, amount,
 }
 
 /**
+ * What differs between the setup that `payload` is and the wallet account that the owner asked for: a text for the
+ * owner, or null when the setup is the owner's request. `payload` is a setup of this network; a caller checks that
+ * first. The owner's account pays the setup, the agent's key becomes the wallet's agent signer, and the wallet holds
+ * `asset` and starts with `amount` of it for the agent's payments.
+ */
+export function nativeSetupDifference(setup: NativeSetupFacts, asked: {owner: string; agent: string | undefined; amount?: string | undefined; asset?: NativeWalletAsset | null | undefined}): string | null {
+  const wanted = assetOf(issuedAsset(asked.asset));
+  if (setup.owner !== asked.owner) return `The step sets the wallet account up from the account ${setup.owner}, not from your account ${asked.owner}.`;
+  // The agent's key can pay with the server: a setup is compared only with an agent key that the owner reviewed.
+  if (asked.agent === undefined) return `The step sets the wallet account up for the agent key ${setup.agent}. This page named no agent key that you reviewed.`;
+  if (setup.agent !== asked.agent) return `The step sets the wallet account up for the agent key ${setup.agent}. You asked for the agent key ${asked.agent}.`;
+  if (setup.asset.symbol !== wanted.symbol || setup.asset.issuer !== wanted.issuer) return `The step sets up a wallet account that holds ${assetLabel(setup.asset)}. You asked for ${assetLabel(wanted)}.`;
+  const amount = asked.amount === undefined ? 0n : stroops(asked.amount);
+  if (amount === null || setup.funding !== amount) return `The step funds the wallet account with ${plainDecimal(setup.funding)} ${setup.asset.symbol}. You asked for ${asked.amount ?? '0'} ${wanted.symbol}.`;
+  return null;
+}
+
+/**
  * What signed setup bytes are: their hash, their roles, the asset of their wallet, the amount of that asset that they
  * fund it with, as decimal text, and their own time bound. Null for bytes that are no setup of this network. The
- * signed bytes decide; saved metadata is unsigned.
+ * signed bytes decide; saved metadata is unsigned. `recorded` reads a setup of the ledger history with the fee that it
+ * paid (`nativeSetupOf`).
  */
-export function signedNativeSetupOf(signedPayload: string, network: string): {hash: string; owner: string; wallet: string; agent: string; server: string; validUntil: number; asset: NativeWalletAsset; amount: string} | null {
+export function signedNativeSetupOf(signedPayload: string, network: string, recorded = false): {hash: string; owner: string; wallet: string; agent: string; server: string; validUntil: number; asset: NativeWalletAsset; amount: string} | null {
   const id = canonicalNetwork(network);
-  const setup = id ? nativeSetupOf(signedPayload, id) : null;
+  const setup = id ? nativeSetupOf(signedPayload, id, recorded) : null;
   if (!id || !setup) return null;
   try {
     const tx = TransactionBuilder.fromXDR(signedPayload, networkPassphrase(id));

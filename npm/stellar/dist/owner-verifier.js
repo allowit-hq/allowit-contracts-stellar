@@ -1,5 +1,103 @@
+import { horizonGet } from './chain-record.js';
+import { signedNativeSetupOf } from './native-wallet.js';
+/** The refusal of a step that differs from the owner's request, or that the page cannot compare with it. */
+export class OwnerStepRefused extends Error {
+    code;
+    constructor(message, code = 'owner_step_differs') {
+        super(message);
+        this.code = code;
+        this.name = 'OwnerStepRefused';
+    }
+}
+const ACTIONS = ['create_wallet', 'extend', 'fund', 'update_params', 'pause', 'resume', 'return', 'close'];
+const KINDS = ['native', 'simple', 'standard', 'custom'];
+const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const text = (v) => typeof v === 'string' && v.length > 0 && v.length <= 1_048_576;
+const optionalText = (v) => v === undefined || text(v);
+/**
+ * The owner's intent of host data, copied once: the element verifies and signs for this copy, whatever the host does
+ * to its object later. Null for data that is no intent.
+ */
+export function ownerIntentOf(value) {
+    if (!object(value) || !object(value.reviewed))
+        return null;
+    const { action, owner, walletKind, wallet, installation, agent, amount, codeHash } = value, { source, params, asset } = value.reviewed;
+    if (!ACTIONS.includes(action) || !KINDS.includes(walletKind) || !text(owner) || typeof source !== 'string'
+        || !object(params) || !optionalText(wallet) || !optionalText(installation) || !optionalText(agent) || !optionalText(amount) || !optionalText(codeHash))
+        return null;
+    if (asset !== undefined && asset !== null && !(object(asset) && text(asset.symbol) && (asset.issuer === null || text(asset.issuer))))
+        return null;
+    let values;
+    try {
+        values = JSON.parse(JSON.stringify(params));
+    }
+    catch {
+        return null;
+    }
+    return {
+        action: action, owner, walletKind: walletKind,
+        reviewed: { source, params: values, ...(object(asset) ? { asset: { symbol: asset.symbol, issuer: asset.issuer } } : {}) },
+        ...(wallet === undefined ? {} : { wallet }), ...(installation === undefined ? {} : { installation }), ...(agent === undefined ? {} : { agent }),
+        ...(amount === undefined ? {} : { amount }), ...(codeHash === undefined ? {} : { codeHash }),
+    };
+}
+const unread = (what) => new OwnerStepRefused(`${what} could not be read from the network, so this step cannot be compared with your request and was not signed. Try again.`, 'network_unavailable');
+/** An account of the public ledger history, or a refusal: an account that cannot be read proves nothing. */
+async function account(network, address, what, send) {
+    const response = await horizonGet(network, `/accounts/${address}`, send);
+    const body = response?.ok ? await response.json().catch(() => null) : null;
+    if (!object(body) || body.account_id !== address || typeof body.sequence !== 'string' || !/^[0-9]{1,19}$/.test(body.sequence)
+        || !object(body.thresholds) || !Array.isArray(body.signers))
+        throw unread(what);
+    const weight = (v) => Number.isInteger(v) && v >= 0 && v <= 255 ? v : null;
+    const low = weight(body.thresholds.low_threshold), medium = weight(body.thresholds.med_threshold), high = weight(body.thresholds.high_threshold);
+    const signers = [];
+    let master = null;
+    for (const signer of body.signers) {
+        const signerWeight = object(signer) ? weight(signer.weight) : null;
+        if (!object(signer) || typeof signer.key !== 'string' || signerWeight === null)
+            throw unread(what);
+        // The account's own key is its master key. Every other signer is listed as the ledger names it: the verifier
+        // refuses a wallet account with a signer that is no account key.
+        if (signer.key === address && signer.type === 'ed25519_public_key')
+            master = signerWeight;
+        else
+            signers.push({ key: signer.key, weight: signerWeight });
+    }
+    if (low === null || medium === null || high === null || master === null)
+        throw unread(what);
+    return { address, sequence: body.sequence, masterWeight: master, lowThreshold: low, mediumThreshold: medium, highThreshold: high, signers };
+}
+/**
+ * The roles of a wallet account from its own setup transaction: the first transaction of the account in the public
+ * ledger history, which the owner signed. A resume restores only the agent's key of this transaction.
+ */
+async function setupRoles(network, intent, send) {
+    const what = 'The setup transaction of the wallet account';
+    const response = await horizonGet(network, `/accounts/${intent.wallet}/transactions?order=asc&limit=1`, send);
+    const body = response?.ok ? await response.json().catch(() => null) : null;
+    const records = object(body) && object(body._embedded) ? body._embedded.records : null;
+    const first = Array.isArray(records) ? records[0] : null;
+    if (!object(first) || first.successful !== true || typeof first.envelope_xdr !== 'string')
+        throw unread(what);
+    // The ledger holds this transaction: it is read with the fee that it paid, whichever host of the rail built it.
+    const setup = signedNativeSetupOf(first.envelope_xdr, network, true);
+    if (!setup || setup.wallet !== intent.wallet)
+        throw unread(what);
+    if (setup.owner !== intent.owner)
+        throw new OwnerStepRefused('Another account than yours set this wallet account up.');
+    return { agent: setup.agent, server: setup.server };
+}
+/** What the verifier needs from the network for `intent`, read from the public ledger history. */
+export async function chainFacts(network, intent, send = fetch) {
+    const owner = await account(network, intent.owner, 'Your account', send);
+    if (intent.walletKind !== 'native' || intent.wallet === undefined)
+        return { owner };
+    const [wallet, roles] = await Promise.all([account(network, intent.wallet, 'The wallet account', send), setupRoles(network, intent, send)]);
+    return { owner, wallet, roles };
+}
 const inputLimit = 512 * 1024;
-const verifierHash = 'd246cab0d28c84d51723a8240ea75f04f842d53f2e60b77c95b70c661cf1c5c7';
+const verifierHash = 'd34dee32a6389b39bef2ffed731776502976b86aa1dcfa40baca4e61ce848857';
 let verifier;
 async function loadVerifier() {
     const response = await fetch(new URL('./owner-verifier.wasm', import.meta.url));
@@ -11,33 +109,53 @@ async function loadVerifier() {
         throw new Error('The Stellar owner verifier differs from the reviewed artifact.');
     }
     const { instance } = await WebAssembly.instantiate(wasm);
-    const { memory, owner_input, owner_verify, owner_wallet } = instance.exports;
-    if (!(memory instanceof WebAssembly.Memory) ||
-        typeof owner_input !== 'function' || typeof owner_verify !== 'function' || typeof owner_wallet !== 'function') {
+    const { memory, owner_input, owner_verify } = instance.exports;
+    if (!(memory instanceof WebAssembly.Memory) || typeof owner_input !== 'function' || typeof owner_verify !== 'function') {
         throw new Error('Invalid Stellar owner verifier.');
     }
     return {
         memory,
         owner_input: () => Number(owner_input()),
         owner_verify: length => Number(owner_verify(length)),
-        owner_wallet: length => Number(owner_wallet(length)),
     };
 }
-async function invoke(payload, operation) {
+/** The account as the verifier reads it. The sequence number is written as a JSON integer of any size. */
+const accountJson = (a) => `{"address":${JSON.stringify(a.address)},"sequence":${/^[0-9]{1,19}$/.test(a.sequence) ? a.sequence : '0'},"masterWeight":${JSON.stringify(a.masterWeight)},`
+    + `"lowThreshold":${JSON.stringify(a.lowThreshold)},"mediumThreshold":${JSON.stringify(a.mediumThreshold)},"highThreshold":${JSON.stringify(a.highThreshold)},"signers":${JSON.stringify(a.signers.map(s => ({ key: s.key, weight: s.weight })))}}`;
+/**
+ * Checks a prepared step against the owner's intent and the page's reads, at the present time. Resolves for the step
+ * of the owner's request. Rejects with `OwnerStepRefused` (code `owner_step_differs`) and the verifier's text for any
+ * other step.
+ */
+export async function verifyOwnerStep(step, intent, chain) {
     verifier ??= loadVerifier().catch(error => {
         verifier = undefined;
         throw error;
     });
     const module = await verifier;
-    const { memory, owner_input } = module;
-    const bytes = new TextEncoder().encode(JSON.stringify(payload));
+    const { reviewed } = intent;
+    const request = {
+        action: intent.action, owner: intent.owner, walletKind: intent.walletKind, source: reviewed.source, params: reviewed.params,
+        ...(reviewed.asset ? { asset: { symbol: reviewed.asset.symbol, issuer: reviewed.asset.issuer } } : {}),
+        ...(intent.wallet === undefined ? {} : { wallet: intent.wallet }), ...(intent.installation === undefined ? {} : { installation: intent.installation }),
+        ...(intent.agent === undefined ? {} : { agent: intent.agent }),
+        ...(intent.amount === undefined ? {} : { amount: intent.amount }), ...(intent.codeHash === undefined ? {} : { codeHash: intent.codeHash }),
+    };
+    const facts = `{"owner":${accountJson(chain.owner)}${chain.wallet ? `,"wallet":${accountJson(chain.wallet)}` : ''}${chain.roles ? `,"roles":${JSON.stringify({ agent: chain.roles.agent, server: chain.roles.server })}` : ''}}`;
+    const input = `{"step":${JSON.stringify({ network: step.network, action: step.action, transactionXdr: step.transactionXdr, transactionHash: step.transactionHash, expiresAt: step.expiresAt })},`
+        + `"intent":${JSON.stringify(request)},"chain":${facts},"now":${Math.floor(Date.now() / 1000)}}`;
+    const bytes = new TextEncoder().encode(input);
     if (bytes.length > inputLimit)
-        throw new Error('The Stellar owner transaction exceeds its size limit.');
-    let address;
+        throw new OwnerStepRefused('The step exceeds the size limit of the check against your request.');
+    let address, refusal = '';
     try {
-        address = owner_input();
-        new Uint8Array(memory.buffer, address, bytes.length).set(bytes);
-        return operation(module, bytes.length, address);
+        address = module.owner_input();
+        new Uint8Array(module.memory.buffer, address, bytes.length).set(bytes);
+        const length = module.owner_verify(bytes.length);
+        if (length > 0)
+            refusal = new TextDecoder().decode(new Uint8Array(module.memory.buffer, address, length).slice());
+        else
+            return;
     }
     catch (error) {
         if (error instanceof WebAssembly.RuntimeError)
@@ -46,32 +164,7 @@ async function invoke(payload, operation) {
     }
     finally {
         if (address !== undefined)
-            new Uint8Array(memory.buffer, address, Math.max(56, bytes.length)).fill(0);
+            new Uint8Array(module.memory.buffer, address, Math.max(4096, bytes.length)).fill(0);
     }
-}
-function verify(step, expected, now, signedXdr) {
-    return invoke({ step, expected, now, signedXdr }, (module, length) => {
-        if (module.owner_verify(length) !== 1) {
-            throw new Error('The Stellar transaction differs from the reviewed owner action.');
-        }
-    });
-}
-/** Check a step before the owner signs it. The step must be fresh now. */
-export function verifyAdkOwnerStep(step, expected) {
-    return verify(step, expected, Math.floor(Date.now() / 1000));
-}
-/**
- * Check a saved signed step at the last second of its time bound, not at the present time. The time bound already
- * limits where it can apply, so an expired step still verifies for recovery and receipts.
- */
-export function verifyAdkOwnerSignature(step, expected, signedXdr) {
-    return verify(step, expected, step.expiresAt - 1, signedXdr);
-}
-export function deriveAdkOwnerWallet(owner, policyInstance) {
-    return invoke({ owner, policyInstance }, (module, length, address) => {
-        const size = module.owner_wallet(length);
-        if (size !== 56)
-            throw new Error('The Stellar wallet selection is invalid.');
-        return new TextDecoder().decode(new Uint8Array(module.memory.buffer, address, size));
-    });
+    throw new OwnerStepRefused(refusal);
 }

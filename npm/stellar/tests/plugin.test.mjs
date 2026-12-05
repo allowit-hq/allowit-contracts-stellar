@@ -8,6 +8,9 @@ import {expiry} from '../dist/elements/base.js';
 
 test('plugin identity, networks and element tags follow the SDK contract', () => {
   assert.equal(plugin.id, 'stellar');
+  // The plugin states that its owner-sign element compares each transaction step with the owner's intent: the element's
+  // own tests hold that claim (owner-sign-element.test.mjs).
+  assert.equal(plugin.ownerSignComparesIntent, true);
   assert.deepEqual(plugin.networks.map(n => n.id), ['stellar:testnet', 'stellar:pubnet']);
   assert.equal(plugin.networks.find(n => n.id === plugin.test.network)?.testnet, true);
   assert.deepEqual(Object.keys(plugin.elements).sort(), ['address', 'amount', 'binding-review', 'explorer-link', 'owner-answer', 'owner-sign', 'receipt', 'wallet-sign-in']);
