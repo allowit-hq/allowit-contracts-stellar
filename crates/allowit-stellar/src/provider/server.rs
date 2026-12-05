@@ -7101,12 +7101,16 @@ mod owner_steps {
                 };
                 assert_eq!(receipt.info().unwrap().status, Status::Confirmed);
                 assert_eq!(sends(&settled), 0);
-                assert_eq!(journal.sent(), "settled");
+                // The record keeps no receipt: each pass reads it from the network.
+                assert_eq!(journal.sent(), "accepted");
             }
-            // A settled step whose receipt the network does not give now is an uncertain error.
+            // An endpoint that does not give the receipt now: the step waits as before, and
+            // nothing is sent.
             let silent = endpoint(|_| {});
-            let unread = run(&mut journal, &silent, &step, NOW + 7).unwrap_err();
-            assert_eq!(unread.code, Error::uncertain("").code);
+            assert!(matches!(
+                run(&mut journal, &silent, &step, NOW + 7),
+                Ok(OwnerStepState::Pending)
+            ));
             assert_eq!(sends(&silent), 0);
         }
 
@@ -7318,7 +7322,12 @@ mod owner_steps {
                 run(&mut journal, &late, &step, BOUND + 3),
                 Ok(OwnerStepState::Settled(_))
             ));
-            assert_eq!(journal.sent(), "settled");
+            // The record keeps no receipt: when the network drops it again, the end answers.
+            assert_eq!(journal.sent(), "ended");
+            assert!(matches!(
+                run(&mut journal, &endpoint(|_| {}), &step, BOUND + 4),
+                Ok(OwnerStepState::Ended)
+            ));
         }
 
         /// The record binds the signed bytes and the whole installation: a pass with other

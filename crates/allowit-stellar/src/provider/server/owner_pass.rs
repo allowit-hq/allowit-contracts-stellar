@@ -15,7 +15,8 @@
 //! 1. The record is read, or started as "not sent". It binds the signed bytes and the whole
 //!    installation: a record of other bytes or of another installation is refused.
 //! 2. A step that possibly left is closed when the clock has reached its time bound, before any
-//!    lookup, and looked up. Its receipt ends it. The clock is read again after the lookup.
+//!    lookup, and looked up. Its receipt ends it; the record keeps no receipt, so each later
+//!    pass reads it again. The clock is read again after the lookup.
 //! 3. A closed step without a receipt asks the sequence proof. It lapsed; or its number is used,
 //!    which the record keeps, and a later lookup that holds no record of it ends it without a
 //!    result; or nothing is proven yet.
@@ -40,8 +41,6 @@ enum Progress {
     PossiblySent,
     /// The network accepted the step.
     Accepted,
-    /// The network holds the step's receipt.
-    Settled,
     /// The sequence proof showed that the step never applied and cannot.
     Lapsed,
     /// The step's number is used and no record of the step answered: it can no longer apply,
@@ -168,21 +167,13 @@ impl Provider {
             return Ok(pass(OwnerStepState::Lapsed));
         }
         // A step that ended without a result is looked up once more in every pass: a receipt
-        // that answers late is its result.
-        if matches!(record.sent, Progress::Settled | Progress::Ended) {
-            return match self.observe_owner(p)? {
-                Some(receipt) => {
-                    if record.sent != Progress::Settled {
-                        record.sent = Progress::Settled;
-                        save(journal, &record)?;
-                    }
-                    Ok(pass(OwnerStepState::Settled(receipt)))
-                }
-                None if record.sent == Progress::Ended => Ok(pass(OwnerStepState::Ended)),
-                None => Err(Error::uncertain(
-                    "The network did not give the receipt of a settled owner step; read again",
-                )),
-            };
+        // that answers late is its result. The record keeps no receipt: it stays "ended", and a
+        // pass after the network dropped the receipt answers the end again.
+        if record.sent == Progress::Ended {
+            return Ok(pass(match self.observe_owner(p)? {
+                Some(receipt) => OwnerStepState::Settled(receipt),
+                None => OwnerStepState::Ended,
+            }));
         }
         if record.possibly_sent() {
             // The time bound is final for a step that possibly left: it closes when the clock
@@ -198,9 +189,10 @@ impl Provider {
             close(&mut record, journal)?;
             let receipt = self.observe_owner(p);
             close(&mut record, journal)?;
+            // The receipt is the step's result. The record keeps none: a later pass reads the
+            // receipt again, and once the network holds it no longer, the step takes the path of
+            // every step without one.
             if let Some(receipt) = receipt? {
-                record.sent = Progress::Settled;
-                save(journal, &record)?;
                 return Ok(pass(OwnerStepState::Settled(receipt)));
             }
             if record.closed {
