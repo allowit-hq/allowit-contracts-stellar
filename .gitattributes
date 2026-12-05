@@ -6,3 +6,7 @@
 /contracts/allowit-custom-policy/policy/*.state text eol=lf
 /contracts/allowit-custom-policy/src/*.figures text eol=lf
 /contracts/allowit-custom-policy/src/*.state text eol=lf
+# The browser owner verifier and the contracts are built from the sources byte for byte, the
+# build scripts run in a Linux image, and the scripts read the hash pins line by line: keep
+# every text file LF on every checkout, also on Windows with core.autocrlf enabled.
+* text=auto eol=lf
