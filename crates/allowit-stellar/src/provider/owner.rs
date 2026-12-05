@@ -171,8 +171,11 @@ fn deploy_native(
 /// What the owner confirms before this rail signs `step` on `network`. A Native wallet is the
 /// agent's own account: its setup, alone or within a Native deployment, creates the account from
 /// the owner's account and funds it with the amount on top of the network's reserve and a fee
-/// float. A refill is a transfer from the owner to the wallet. The amount is the text that the
-/// owner typed; the step itself refuses an amount that it cannot read before anything is signed.
+/// float. A refill is a transfer from the owner to the wallet, and its question states the
+/// amount when it is one that the refill reads: a positive decimal of at most seven places. Any
+/// other text is not shown, and the refill refuses it before anything is signed. The amount of a
+/// setup is the text that the owner typed; the step itself refuses an amount that it cannot read
+/// before anything is signed.
 fn question(network: &str, step: owner::Question<'_>) -> Option<String> {
     let funding = |amount: Option<&str>| match amount {
         Some(amount) => {
@@ -189,9 +192,13 @@ fn question(network: &str, step: owner::Question<'_>) -> Option<String> {
             "Create this agent's wallet account on {network} from the owner's account, fund it with {}, set its signers, and bind this exact policy to it",
             funding(amount)
         )),
-        owner::Question::Fund { .. } => {
-            Some("Transfer this amount from the owner to the selected wallet".into())
-        }
+        owner::Question::Fund { amount } => Some(match workflow::amount_units(amount) {
+            // The refill reads "5." as 5; the question shows only a number that reads whole.
+            Ok(_) if !amount.ends_with('.') => format!(
+                "Transfer {amount} of the wallet's asset from the owner to the selected wallet"
+            ),
+            _ => "Transfer this amount from the owner to the selected wallet".into(),
+        }),
         _ => None,
     }
 }
@@ -1040,10 +1047,39 @@ mod storage_boundary_tests {
             asked(Question::NativeDeploy { amount: None }),
             "Create this agent's wallet account on net:test from the owner's account, fund it with the network's reserve and a fee float, set its signers, and bind this exact policy to it"
         );
+        // A refill states its amount, so two amounts read differently.
         assert_eq!(
-            asked(Question::Fund { amount: "5" }),
-            "Transfer this amount from the owner to the selected wallet"
+            asked(Question::Fund { amount: "2.5" }),
+            "Transfer 2.5 of the wallet's asset from the owner to the selected wallet"
         );
+        assert_eq!(
+            asked(Question::Fund { amount: "25" }),
+            "Transfer 25 of the wallet's asset from the owner to the selected wallet"
+        );
+        assert_eq!(
+            asked(Question::Fund {
+                amount: "0.0000001"
+            }),
+            "Transfer 0.0000001 of the wallet's asset from the owner to the selected wallet"
+        );
+        // A text that the refill does not read as a positive amount is not shown.
+        for unread in [
+            "",
+            ".",
+            "0",
+            "5.",
+            "-1",
+            "2,5",
+            "1.2.3",
+            "0.00000001",
+            "20\u{1b}[2K",
+            "five",
+        ] {
+            assert_eq!(
+                asked(Question::Fund { amount: unread }),
+                "Transfer this amount from the owner to the selected wallet"
+            );
+        }
     }
 
     #[test]
