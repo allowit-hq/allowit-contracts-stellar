@@ -33,7 +33,7 @@ dependencies = [
 [[package]]
 name = "allowit-core"
 version = "0.21.0"
-source = "git+https://github.com/allowit-hq/allowit-core.git?rev=01054176c3b622467131e9a939981ecf39574ec6#01054176c3b622467131e9a939981ecf39574ec6"
+source = "git+https://github.com/allowit-hq/allowit-core.git?rev=16c2b02fc45d6bed0582ceaf91d0b9713bdb7d0f#16c2b02fc45d6bed0582ceaf91d0b9713bdb7d0f"
 dependencies = [
  "serde",
  "serde_json",

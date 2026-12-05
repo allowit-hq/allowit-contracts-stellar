@@ -998,14 +998,22 @@ impl Provider {
         self.runtime.rpc()
     }
     /// Refuse a transport that serves another network than this provider's: what such an endpoint
-    /// holds or lacks says nothing about this network.
+    /// holds or lacks says nothing about this network. A reply that names another network is a
+    /// configuration error. A reply that names no network establishes none: it is an uncertain
+    /// error, as a call without a reply is.
     fn transport_network(&self) -> Result<()> {
-        if checked(self.rpc().call("getNetwork", serde_json::json!({})))?["passphrase"].as_str()
-            != Some(checked(native::passphrase(&self.network))?)
-        {
-            return Err(Error::config("Runtime transport network differs"));
+        let expected = checked(native::passphrase(&self.network))?;
+        let reply = self
+            .rpc()
+            .call("getNetwork", serde_json::json!({}))
+            .map_err(uncertain_read)?;
+        match reply["passphrase"].as_str() {
+            Some(served) if served == expected => Ok(()),
+            Some(_) => Err(Error::config("Runtime transport network differs")),
+            None => Err(Error::uncertain(
+                "The runtime transport named no network; the read decides nothing",
+            )),
         }
-        Ok(())
     }
     /// The vault's value of `shares` in asset units. The read simulates from an account that
     /// exists: the sending account of a policy wallet, or the keypair wallet itself. The server's
@@ -4284,6 +4292,27 @@ mod keypair_wallet_owner_tests {
             );
         }
         assert_eq!(*calls.3.lock().unwrap(), ["getNetwork", "getNetwork"]);
+        /// An endpoint whose `getNetwork` reply names no network.
+        struct Unnamed;
+        impl rpc::Rpc for Unnamed {
+            fn call(
+                &self,
+                method: &str,
+                _: serde_json::Value,
+            ) -> native::Result<serde_json::Value> {
+                match method {
+                    "getNetwork" => Ok(serde_json::json!({})),
+                    _ => Err(format!("Unexpected call {method}")),
+                }
+            }
+        }
+        // A reply that names no network establishes none: an uncertain error, and no account is
+        // read.
+        let unnamed = Provider::from_rpc(&c.network, Arc::new(Unnamed));
+        assert_eq!(
+            unnamed.wallet_closed(&installation, 100).unwrap_err().code,
+            Error::uncertain("").code
+        );
         // The same for the wallet's resources and for every owner step that is prepared from the
         // wallet's state, the close among them.
         for refused in [
