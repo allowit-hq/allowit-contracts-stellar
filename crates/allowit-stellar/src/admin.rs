@@ -229,6 +229,8 @@ enum Reach {
 struct Snapshot {
     owner: AccountState,
     deployment_version: DeploymentVersion,
+    /// The pause flag of the fixed header.
+    paused: bool,
     state: Option<packed::Configuration>,
 }
 impl AccountState {
@@ -336,6 +338,7 @@ impl OwnerAdmin<'_> {
         Ok(Snapshot {
             owner,
             deployment_version: DeploymentVersion(u64::from(header.deployment_version)),
+            paused: header.paused,
             state,
         })
     }
@@ -777,6 +780,12 @@ impl OwnerAdmin<'_> {
     /// never blocks it, so the owner can always prepare a pause or resume.
     pub fn deployment_version(&self) -> Result<DeploymentVersion> {
         Ok(self.snapshot(Reach::Layout)?.deployment_version)
+    }
+    /// Whether the wallet is paused, read as `recover` reads the wallet: the fixed header and
+    /// the owner-only account. A changed executable or policy binding never blocks the read, so
+    /// the owner can always learn whether a pause or a resume has something left to do.
+    pub fn paused(&self) -> Result<bool> {
+        Ok(self.snapshot(Reach::Kept)?.paused)
     }
     /// The current decoded configuration, read as owner preparation does.
     pub fn custody(&self) -> Result<packed::Configuration> {

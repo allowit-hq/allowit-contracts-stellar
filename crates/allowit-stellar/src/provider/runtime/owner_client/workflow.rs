@@ -1,8 +1,10 @@
 //! Retained owner workflows. A session identifies the owner; only checked native intent can request a signature.
+mod step;
 use super::*;
 use allowit_core::client::store::Store;
 use native::owner_intent::{self, ExpectedOwnerIntent, OwnerAction, OwnerLimits, OwnerTransaction};
 use native::{OperationStatus, WalletConfig, WalletRoute, rpc};
+pub(crate) use step::{StepAction, StepCapabilities, wallet_step};
 
 /// The server's code for a Native draft whose wallet account the owner's setup creates first.
 const WALLET_SETUP_REQUIRED: &str = "wallet_setup_required";
@@ -100,6 +102,11 @@ enum Work {
     UpdateParams {
         update: crate::host::runtime::ParamsUpdate,
     },
+    /// One owner action on the installed wallet that this client builds, signs and sends
+    /// itself ([`step::wallet_step`]). No server prepares or sends its transactions.
+    WalletStep {
+        action: StepAction,
+    },
 }
 /// The selection after a confirmed params update: the same policy and wallet with the new
 /// params in the installation and in the portable binding.
@@ -175,6 +182,10 @@ struct RetainedStep {
     signature: Option<Vec<u8>>,
     submitted: bool,
     receipt: Option<rpc::VerifiedReceipt>,
+    /// The RPC's latest ledger when this client prepared the step, for a step that it sends
+    /// itself: the history from that ledger on can prove that the step never applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepared_ledger: Option<u64>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -948,6 +959,12 @@ impl OwnerClient {
                             "params":update.changes,
                             "expectedRevision":update.expected_revision}),
                     ),
+                    // The server prepares no step of this work: its own workflow builds them.
+                    Work::WalletStep { .. } => {
+                        return Err(Error::config(
+                            "Owner request ID already binds another workflow",
+                        ));
+                    }
                 };
                 allowit_core::client::progress::report(
                     "Preparing the owner transaction with the Allowit server",
@@ -1021,6 +1038,7 @@ impl OwnerClient {
                     signature: None,
                     submitted: false,
                     receipt: None,
+                    prepared_ledger: None,
                 };
                 checked(owner_intent::validate_owner_transaction(
                     &packet(&retained.packet)?,
@@ -1204,6 +1222,7 @@ impl OwnerClient {
                 Work::Deploy { .. } => "installed",
                 Work::Fund { .. } => "funded",
                 Work::UpdateParams { .. } => "updated",
+                Work::WalletStep { ref action } => action.state(),
             }
             .into(),
             selection,
@@ -2608,6 +2627,7 @@ mod submit_refusal_tests {
             signature: None,
             submitted: true,
             receipt: None,
+            prepared_ledger: None,
         };
         // A step without a verified receipt reports none.
         assert_eq!(OwnerReceipt::of(&step), None);

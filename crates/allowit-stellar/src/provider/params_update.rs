@@ -255,6 +255,11 @@ pub fn verify(rpc: &dyn rpc::Rpc, policy_id: &str, c: &WalletConfig) -> Result<V
                 }),
             ),
         ];
+        // The owner pauses a keypair wallet by removing its agent signer: the account then
+        // holds the owner and the server only.
+        let paused = account
+            .wallet_status(&c.owner, &c.agent, &c.server)
+            .is_ok_and(|status| status == native::owner::WalletStatus::Paused);
         return Ok(Verification::new(
             policy_id.into(),
             c.network.clone(),
@@ -263,7 +268,7 @@ pub fn verify(rpc: &dyn rpc::Rpc, policy_id: &str, c: &WalletConfig) -> Result<V
                 wallet: c.wallet.clone(),
                 wallet_kind: kind,
                 revision: 0,
-                paused: false,
+                paused,
                 counters_from: "server".into(),
                 counters: None,
                 params: BTreeMap::new(),
