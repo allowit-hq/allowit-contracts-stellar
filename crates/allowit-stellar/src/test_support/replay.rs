@@ -134,10 +134,16 @@ impl WalletReplay {
         let digest = rpc::signed_transaction_hash(network, payload)?;
         native::admin::with_source_signature(network, payload, &(self.owner)(&digest)?)
     }
-    /// The entry of an account: with `holdings`, the wallet's balance and whether it holds a
-    /// trustline, whose reserve the account pays.
-    fn account_reply(&self, state: &native::AccountState, holdings: Option<(i64, bool)>) -> Value {
+    /// The entry of an account in a reply of the ledger `ledger`: with `holdings`, the wallet's
+    /// balance and whether it holds a trustline, whose reserve the account pays.
+    fn account_reply(
+        &self,
+        ledger: u32,
+        state: &native::AccountState,
+        holdings: Option<(i64, bool)>,
+    ) -> Value {
         let mut reply = account_entry(state);
+        reply["latestLedger"] = json!(ledger);
         if let Some((balance, trustline)) = holdings {
             let x::LedgerEntryData::Account(mut account) =
                 native::read(reply["entries"][0]["xdr"].as_str().unwrap()).unwrap()
@@ -298,11 +304,12 @@ impl rpc::Rpc for WalletReplay {
                     let address = native::account_for_public_key(&key.0);
                     let state = self.state.lock().unwrap();
                     if address == c.owner {
-                        return Ok(self.account_reply(&state.owner, None));
+                        return Ok(self.account_reply(state.ledger, &state.owner, None));
                     }
                     if address == c.wallet {
                         return Ok(match &state.wallet {
                             Some(wallet) => self.account_reply(
+                                state.ledger,
                                 wallet,
                                 Some((state.balance, state.issued.is_some())),
                             ),

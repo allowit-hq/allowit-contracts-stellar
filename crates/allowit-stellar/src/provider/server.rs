@@ -4158,12 +4158,7 @@ mod keypair_wallet_owner_tests {
         /// An endpoint of the network `0` that answers a read of the account `2` with `1`, and
         /// of no other account: after a close the owner's account is still there. It keeps the
         /// name of every call.
-        struct Gone(
-            &'static str,
-            serde_json::Value,
-            String,
-            Mutex<Vec<String>>,
-        );
+        struct Gone(&'static str, serde_json::Value, String, Mutex<Vec<String>>);
         impl rpc::Rpc for Gone {
             fn call(
                 &self,
@@ -4245,10 +4240,7 @@ mod keypair_wallet_owner_tests {
             let undecided = trailing.wallet_closed(&installation, 121).unwrap_err();
             assert_eq!(undecided.message, rpc::ACCOUNT_READ_TRAILS);
             assert_eq!(undecided.code, Error::uncertain("").code);
-            assert_eq!(
-                *calls.3.lock().unwrap(),
-                ["getNetwork", "getLedgerEntries"]
-            );
+            assert_eq!(*calls.3.lock().unwrap(), ["getNetwork", "getLedgerEntries"]);
         }
         // The same reply that holds the account shows the wallet present for a caller that
         // knows it at the reply's ledger.
