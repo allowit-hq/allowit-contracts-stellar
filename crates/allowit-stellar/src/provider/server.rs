@@ -1133,10 +1133,7 @@ impl Provider {
         let started = std::time::Instant::now();
         let bound = |at: u64| {
             if at >= data.original.expires_at {
-                return Err(Error::coded(
-                    OWNER_TRANSACTION_EXPIRED,
-                    "The owner step is at or past its time bound: it is not sent again.",
-                ));
+                return Err(step_expired());
             }
             Ok(())
         };
@@ -1327,6 +1324,13 @@ fn transport_error(text: String) -> Error {
         uncertain.code = failed.code;
     }
     uncertain
+}
+/// The final refusal of a step at or past its time bound, its send cutoff.
+fn step_expired() -> Error {
+    Error::coded(
+        OWNER_TRANSACTION_EXPIRED,
+        "The owner step is at or past its time bound: it is not sent again.",
+    )
 }
 /// A read that failed after the caller's input was checked: an uncertain error, whether the
 /// transport gave no reply or the reply is no valid answer. An endpoint that gave no answer keeps
@@ -5634,6 +5638,14 @@ mod owner_steps {
         /// The sequence number of the account that signs the steps, as a read of that account
         /// gives it at ledger `entries_ledger`. The steps of these tests have the number 42.
         owner_sequence: i64,
+        /// The endpoint serves another network.
+        other_network: bool,
+        /// The account that signs the steps is gone from the network.
+        account_gone: bool,
+        /// How long a lookup of a transaction takes.
+        lookup_takes: std::time::Duration,
+        /// The lookups that find nothing before the endpoint holds `receipt`.
+        misses_first: usize,
     }
     impl Steps {
         fn new() -> Self {
@@ -5658,6 +5670,10 @@ mod owner_steps {
                 installed_until: 0,
                 entries_take: std::time::Duration::ZERO,
                 owner_sequence: 41,
+                other_network: false,
+                account_gone: false,
+                lookup_takes: std::time::Duration::ZERO,
+                misses_first: 0,
             }
         }
         fn sent(&self) -> bool {
@@ -5683,6 +5699,9 @@ mod owner_steps {
                 return Err(format!("{method}: the endpoint is unreachable"));
             }
             Ok(match method {
+                "getNetwork" if self.other_network => {
+                    serde_json::json!({"passphrase": "Another Network ; 2026"})
+                }
                 "getNetwork" => serde_json::json!({"passphrase": native::passphrase(NETWORK)?}),
                 // The head is ledger 120 until the entries are read, and `closing` after that.
                 "getLatestLedger" => {
@@ -5749,6 +5768,7 @@ mod owner_steps {
                     let mut entries = Vec::new();
                     for key in params["keys"].as_array().unwrap() {
                         match native::read(key.as_str().unwrap())? {
+                            x::LedgerKey::Account(_) if self.account_gone => {}
                             x::LedgerKey::Account(asked) => {
                                 let x::PublicKey::PublicKeyTypeEd25519(key) = asked.account_id.0;
                                 let mut state = crate::test_support::owner::fresh(
@@ -5802,7 +5822,12 @@ mod owner_steps {
                     }
                     serde_json::json!({"latestLedger": self.entries_ledger, "entries": entries})
                 }
-                "getTransaction" if self.holds => self.receipt.clone(),
+                "getTransaction"
+                    if self.holds && self.looked_up.lock().unwrap().len() > self.misses_first =>
+                {
+                    std::thread::sleep(self.lookup_takes);
+                    self.receipt.clone()
+                }
                 "getTransaction" => serde_json::json!({"status": "NOT_FOUND",
                     "txHash": params["hash"],
                     "oldestLedger": 10, "latestLedger": 120,
@@ -7075,8 +7100,13 @@ mod owner_steps {
                 run(&mut journal, &steps, &step, NOW),
                 Ok(OwnerStepState::Pending)
             ));
-            // The first save came before any call of the endpoint, the second after the send.
-            assert_eq!(journal.saved_after, [0, 1]);
+            // The first save came after the endpoint named its network and before the send,
+            // the second after the send.
+            assert_eq!(journal.saved_after, [1, 2]);
+            assert_eq!(
+                *steps.calls.lock().unwrap(),
+                ["getNetwork", "sendTransaction"]
+            );
             journal.watched = None;
             // Two saves: "possibly sent" before the send, the network's answer after it.
             assert_eq!(
@@ -7315,7 +7345,10 @@ mod owner_steps {
                 run(&mut journal, &still, &step, BOUND + 2),
                 Ok(OwnerStepState::Ended)
             ));
-            assert_eq!(*still.calls.lock().unwrap(), ["getTransaction"]);
+            assert_eq!(
+                *still.calls.lock().unwrap(),
+                ["getNetwork", "getTransaction"]
+            );
             // A receipt that answers late is the step's result.
             let late = holding(&step);
             assert!(matches!(
@@ -7328,6 +7361,159 @@ mod owner_steps {
                 run(&mut journal, &endpoint(|_| {}), &step, BOUND + 4),
                 Ok(OwnerStepState::Ended)
             ));
+        }
+
+        /// An endpoint of another network decides nothing and gets no signed bytes: a step
+        /// that never left is not sent to it and gets no record, and a step that possibly left
+        /// is not looked up there and keeps its record. The refusal is a configuration error.
+        #[test]
+        fn an_endpoint_of_another_network_gets_no_step_and_ends_none() {
+            // A step of a keypair wallet, and one without an installation: neither reads the
+            // wallet's liveness, so only the pass asks the endpoint for its network.
+            let keypair = crate::test_support::owner::native_selection().config;
+            let step = funding(&policy_wallet());
+            for on in [Some(installed(&keypair)), None] {
+                let other = endpoint(|s| s.other_network = true);
+                let mut journal = Journal::default();
+                let refused = provider(&other)
+                    .run_owner_step(&mut journal, &step, on.as_ref(), NOW)
+                    .map(|pass| pass.state)
+                    .unwrap_err();
+                assert_eq!(refused.code, Error::config("").code);
+                assert_eq!(*other.calls.lock().unwrap(), ["getNetwork"]);
+                assert!(journal.record.is_none());
+            }
+            // A step that possibly left: its record stays, and nothing is looked up.
+            let mut journal = Journal::default();
+            run(&mut journal, &endpoint(|s| s.send = None), &step, NOW).unwrap();
+            let before = journal.record.clone();
+            for now in [NOW + 1, BOUND + 5] {
+                let other = endpoint(|s| {
+                    s.other_network = true;
+                    s.holds = true;
+                    s.receipt = confirmed(&step);
+                });
+                let refused = run(&mut journal, &other, &step, now).unwrap_err();
+                assert_eq!(refused.code, Error::config("").code);
+                assert_eq!(*other.calls.lock().unwrap(), ["getNetwork"]);
+            }
+            // The pass at the bound closed the step before it asked the endpoint; nothing else
+            // of the record changed.
+            assert_eq!(journal.held()["closed"], true);
+            assert_eq!(journal.sent(), "possiblySent");
+            assert!(before.is_some());
+        }
+
+        /// The time bound is read once more after the write that records the step as possibly
+        /// sent: a write that takes the pass to the bound sends nothing. A step that never left
+        /// is then refused for good and recorded as not sent.
+        #[test]
+        fn a_write_that_takes_the_pass_to_its_bound_sends_nothing() {
+            /// A journal whose every save takes more than a second.
+            #[derive(Default)]
+            struct Slow(Journal);
+            impl OwnerStepJournal for Slow {
+                fn load(&self) -> Result<Option<Vec<u8>>> {
+                    self.0.load()
+                }
+                fn save(&mut self, record: &[u8]) -> Result<()> {
+                    std::thread::sleep(std::time::Duration::from_millis(1_100));
+                    self.0.save(record)
+                }
+            }
+            let step = funding(&policy_wallet());
+            let steps = endpoint(|_| {});
+            let mut journal = Slow::default();
+            // The check passes at the second before the bound; the write ends at the bound.
+            let refused = provider(&steps)
+                .run_owner_step(&mut journal, &step, None, BOUND - 2)
+                .map(|pass| pass.state)
+                .unwrap_err();
+            assert_eq!(refused.api_code.as_deref(), Some(OWNER_TRANSACTION_EXPIRED));
+            assert_eq!(sends(&steps), 0);
+            assert_eq!(journal.0.sent(), "notSent");
+        }
+
+        /// A receipt that a lookup returns is the pass's answer, whatever the clock says after
+        /// the lookup and whatever the closing write does: here the lookup takes the pass past
+        /// the bound and the journal then refuses every write.
+        #[test]
+        fn a_receipt_answers_also_when_the_closing_write_fails() {
+            let step = funding(&policy_wallet());
+            let mut journal = Journal::default();
+            run(&mut journal, &endpoint(|s| s.send = None), &step, NOW).unwrap();
+            let slow = endpoint(|s| {
+                s.holds = true;
+                s.receipt = confirmed(&step);
+                s.lookup_takes = std::time::Duration::from_millis(1_100);
+            });
+            journal.fails = true;
+            assert!(matches!(
+                run(&mut journal, &slow, &step, BOUND - 2),
+                Ok(OwnerStepState::Settled(_))
+            ));
+            assert_eq!(sends(&slow), 0);
+        }
+
+        /// A closed step whose first lookup finds nothing and whose proof's own lookup finds
+        /// the step's record: the pass reads the receipt and answers it. The record of the
+        /// network is never reduced to "pending" while the pass holds it.
+        #[test]
+        fn a_record_that_the_proofs_lookup_finds_is_answered_as_the_receipt() {
+            let step = funding(&policy_wallet());
+            let mut journal = Journal::default();
+            run(&mut journal, &endpoint(|s| s.send = None), &step, NOW).unwrap();
+            // The pass's lookup misses; the proof's lookup and the one after it hold the receipt.
+            let late = endpoint(|s| {
+                s.holds = true;
+                s.receipt = confirmed(&step);
+                s.misses_first = 1;
+            });
+            assert!(matches!(
+                run(&mut journal, &late, &step, BOUND),
+                Ok(OwnerStepState::Settled(_))
+            ));
+            assert_eq!(sends(&late), 0);
+            assert_eq!(late.looked_up.lock().unwrap().len(), 3);
+        }
+
+        /// A closed step whose source account is gone from the network at a ledger that closed
+        /// after the bound can no longer apply, and the read does not say whether it applied:
+        /// it takes the path of a used number, to its end without a result. It does not stay
+        /// pending for good, and no lapse is claimed for it.
+        #[test]
+        fn a_closed_step_whose_account_is_gone_ends_without_a_result() {
+            let step = funding(&policy_wallet());
+            let mut journal = Journal::default();
+            run(&mut journal, &endpoint(|s| s.send = None), &step, NOW).unwrap();
+            let gone = || endpoint(|s| s.account_gone = true);
+            assert!(matches!(
+                run(&mut journal, &gone(), &step, BOUND),
+                Ok(OwnerStepState::Pending)
+            ));
+            assert_eq!(journal.held()["usedAt"], 120);
+            assert!(matches!(
+                run(&mut journal, &gone(), &step, BOUND + 1),
+                Ok(OwnerStepState::Ended)
+            ));
+            assert_eq!(journal.sent(), "ended");
+        }
+
+        /// A lookup of the pass that fails, by a reply that is no valid answer too, is an
+        /// uncertain error: it is no refusal of the step, and nothing is sent.
+        #[test]
+        fn a_lookup_of_a_pass_that_gives_no_valid_answer_is_uncertain() {
+            let step = funding(&policy_wallet());
+            let mut journal = Journal::default();
+            run(&mut journal, &endpoint(|s| s.send = None), &step, NOW).unwrap();
+            let broken = endpoint(|s| {
+                s.holds = true;
+                s.receipt = serde_json::json!({"status": "SUCCESS"});
+            });
+            let failed = run(&mut journal, &broken, &step, NOW + 1).unwrap_err();
+            assert_eq!(failed.code, Error::uncertain("").code);
+            assert_eq!(sends(&broken), 0);
+            assert_eq!(journal.sent(), "possiblySent");
         }
 
         /// The record binds the signed bytes and the whole installation: a pass with other

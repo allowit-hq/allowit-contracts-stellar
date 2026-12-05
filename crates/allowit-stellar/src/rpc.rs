@@ -1012,21 +1012,22 @@ pub enum StepEnd {
     /// so it applies only at the account's number plus one: it did not apply, and the bound
     /// keeps it from applying.
     Lapsed,
-    /// The source account's sequence number is at or above the step's at `ledger`: the step can
-    /// no longer apply. The account's entry does not say whether the step took the number or
-    /// another transaction did.
+    /// The source account's sequence number is at or above the step's at `ledger`, or the account
+    /// is gone from the network there: the step can no longer apply. The account does not say
+    /// whether the step took the number or another transaction did.
     NumberUsed { ledger: u32 },
     /// The number was used (the caller's `used_at`), and a lookup at that ledger or a later one
     /// holds no record of the step: the step can no longer apply, and its result was not read.
     Ended,
-    /// Nothing is proven: the network holds a record of the step, which its receipt answers; no
-    /// ledger closed after the time bound yet; the step has another precondition than a time
-    /// bound; or its source account is not on the network.
+    /// The network holds a record of the step: its receipt answers.
+    Recorded,
+    /// Nothing is proven: no ledger closed after the time bound yet, or the step has another
+    /// precondition than a time bound.
     Open,
 }
 /// A reply of the account read names a ledger before the head whose close time was read: the
 /// sequence proof needs the account at that head or after it, so the reply decides nothing.
-pub const STEP_END_TRAILS: &str = "The network answered the read of the owner's account from a ledger before the head that it gave for the step. The read decides nothing; read again.";
+pub const STEP_END_TRAILS: &str = "The network answered the read of the step's source account from a ledger before the head that it gave for the step. The read decides nothing; read again.";
 /// The end of the sent owner step `original`, without its receipt ([`StepEnd`]). `used_at` is
 /// the ledger of an earlier read that showed the step's number used, if the caller holds one.
 ///
@@ -1057,7 +1058,7 @@ pub fn owner_step_end(
         json!({ "hash": hex(&original.transaction_hash) }),
     )?;
     if lookup["status"] != "NOT_FOUND" {
-        return Ok(StepEnd::Open);
+        return Ok(StepEnd::Recorded);
     }
     let head = owner_observation::ledger(&lookup["latestLedger"])?;
     let closed = lookup["latestLedgerCloseTime"]
@@ -1075,9 +1076,10 @@ pub fn owner_step_end(
         return Err(STEP_END_TRAILS.into());
     }
     Ok(match account {
-        None => StepEnd::Open,
         Some(account) if account.sequence < number => StepEnd::Lapsed,
-        Some(_) => StepEnd::NumberUsed { ledger },
+        // A number at or above the step's, or no account: this ledger closed after the time
+        // bound, so the step can no longer apply, and the read does not say whether it did.
+        Some(_) | None => StepEnd::NumberUsed { ledger },
     })
 }
 /// The network's minimum lifetime of a persistent entry, in ledgers: the lifetime of code that
@@ -2985,7 +2987,7 @@ mod owner_step_end_tests {
         // tried.
         for status in ["SUCCESS", "FAILED"] {
             let (answer, calls) = end(lookup(status, 900, 1_001), entries(900, Some(41)), None);
-            assert_eq!(answer, Ok(StepEnd::Open), "{status}");
+            assert_eq!(answer, Ok(StepEnd::Recorded), "{status}");
             assert_eq!(calls, ["getTransaction"]);
         }
         // The account's reply is of a ledger before the head whose close time was read.
@@ -3019,9 +3021,16 @@ mod owner_step_end_tests {
             .0
             .is_err()
         );
-        // The owner's account is not on the network: nothing is proven.
+        // The source account is gone from the network at a ledger that closed after the time
+        // bound: the step can no longer apply, and the read does not say whether it applied. It
+        // takes the path of a used number; no lapse is claimed.
         assert_eq!(
             end(lookup("NOT_FOUND", 900, 1_001), entries(900, None), None).0,
+            Ok(StepEnd::NumberUsed { ledger: 900 })
+        );
+        // Before a ledger closed after the bound, an absent account proves nothing either.
+        assert_eq!(
+            end(lookup("NOT_FOUND", 900, 1_000), entries(900, None), None).0,
             Ok(StepEnd::Open)
         );
     }
@@ -3064,7 +3073,7 @@ mod owner_step_end_tests {
                 Some(901)
             )
             .0,
-            Ok(StepEnd::Open)
+            Ok(StepEnd::Recorded)
         );
     }
     /// A step with another precondition than a time bound can apply at another number: the

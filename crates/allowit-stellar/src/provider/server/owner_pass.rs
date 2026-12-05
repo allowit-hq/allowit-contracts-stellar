@@ -5,26 +5,36 @@
 //! `RuntimeProvider::run_owner_step`). The record is this rail's own: the caller keeps its bytes
 //! and reads none of them.
 //!
-//! A pass keeps Core's rules. Only the step's receipt, or the sequence proof that it never
-//! applied and cannot ([`rpc::owner_step_end`]), ends a step that possibly left. The record says
-//! "possibly sent" before the bytes leave. At its time bound a step that possibly left is closed
-//! and never sent again. A lookup that fails sends nothing.
+//! A pass keeps Core's rules. Only the step's receipt, or the sequence proof
+//! ([`rpc::owner_step_end`]) that it never applied and cannot, or that it can no longer apply
+//! while no receipt of it answers, ends a step that possibly left. The record says "possibly
+//! sent" before the bytes leave. At its time bound a step that possibly left is closed and never
+//! sent again. A lookup that fails sends nothing.
+//!
+//! One boundary stays, and no rail can close it: the write that closes a step can fail. The
+//! pass then ends with that error, and the record stays open. Only a caller whose clock goes
+//! back to before the bound can let such a step leave again, and the network then refuses it:
+//! the bound is the network's to enforce.
 //!
 //! The order of a pass:
 //!
-//! 1. The record is read, or started as "not sent". It binds the signed bytes and the whole
-//!    installation: a record of other bytes or of another installation is refused.
+//! 1. The record is read, or started as "not sent". It binds the signed bytes and the
+//!    installation's whole configuration (its native document): a record of other bytes or of
+//!    another configuration is refused. Before its first lookup and before a first send, a
+//!    pass asks the endpoint for its network: an endpoint of another network decides nothing
+//!    and gets no signed bytes.
 //! 2. A step that possibly left is closed when the clock has reached its time bound, before any
 //!    lookup, and looked up. Its receipt ends it; the record keeps no receipt, so each later
 //!    pass reads it again. The clock is read again after the lookup.
-//! 3. A closed step without a receipt asks the sequence proof. It lapsed; or its number is used,
-//!    which the record keeps, and a later lookup that holds no record of it ends it without a
-//!    result; or nothing is proven yet.
+//! 3. A closed step without a receipt asks the sequence proof. It lapsed; or its number is used
+//!    or its account gone, which the record keeps, and a later lookup that holds no record of it
+//!    ends it without a result; or the proof's own lookup holds a record of it, and its receipt
+//!    is read again; or nothing is proven yet.
 //! 4. A step that the network accepted waits for its receipt and is not sent again.
 //! 5. A step that never left, or whose send was uncertain, is checked and sent. The record takes
-//!    "possibly sent" before the send, and the send's answer after it.
+//!    "possibly sent" before the send, the time bound is read once more after that write, and
+//!    the record takes the send's answer after the send.
 use super::*;
-use crate::host::vendors::RuntimeProvider;
 use rpc::owner_observation::LifetimeEntries;
 
 /// This rail's figure for "soon": seven days of ledgers at five seconds each.
@@ -54,8 +64,8 @@ struct StepRecord {
     version: u8,
     /// The SHA-256 of the signed step's packet: the record is of these bytes alone.
     step: String,
-    /// The SHA-256 of the whole installation that the step acts on, or none for a step that
-    /// leaves before its wallet is installed.
+    /// The SHA-256 of the whole configuration of the installation that the step acts on (its
+    /// native document), or none for a step that leaves before its wallet is installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     installation: Option<String>,
     sent: Progress,
@@ -72,8 +82,8 @@ impl StepRecord {
     }
 }
 
-/// The notice of a wallet whose instance or code passes its lifetime within
-/// [`SOON_LEDGERS`] of the read's ledger. Both entries are live at that ledger.
+/// The notice of a wallet whose instance or code passes its lifetime in less than
+/// [`SOON_LEDGERS`] from the read's ledger. Both entries are live at that ledger.
 pub(super) fn expiry_warning(entries: &LifetimeEntries) -> Vec<Warning> {
     if !(entries.instance_live && entries.code_live) {
         return Vec::new();
@@ -170,7 +180,8 @@ impl Provider {
         // that answers late is its result. The record keeps no receipt: it stays "ended", and a
         // pass after the network dropped the receipt answers the end again.
         if record.sent == Progress::Ended {
-            return Ok(pass(match self.observe_owner(p)? {
+            self.transport_network()?;
+            return Ok(pass(match self.receipt_in_pass(p, &data)? {
                 Some(receipt) => OwnerStepState::Settled(receipt),
                 None => OwnerStepState::Ended,
             }));
@@ -187,16 +198,21 @@ impl Provider {
                 Ok::<(), Error>(())
             };
             close(&mut record, journal)?;
-            let receipt = self.observe_owner(p);
+            // What an endpoint of another network holds or lacks ends nothing.
+            self.transport_network()?;
+            // The receipt is the step's result, whatever the clock says now and whatever a
+            // later write would do. The record keeps none: a later pass reads the receipt again,
+            // and once the network holds it no longer, the step takes the path of every step
+            // without one.
+            let missed = match self.receipt_in_pass(p, &data) {
+                Ok(Some(receipt)) => return Ok(pass(OwnerStepState::Settled(receipt))),
+                Ok(None) => Ok(()),
+                Err(failed) => Err(failed),
+            };
             close(&mut record, journal)?;
-            // The receipt is the step's result. The record keeps none: a later pass reads the
-            // receipt again, and once the network holds it no longer, the step takes the path of
-            // every step without one.
-            if let Some(receipt) = receipt? {
-                return Ok(pass(OwnerStepState::Settled(receipt)));
-            }
+            missed?;
             if record.closed {
-                return self.closed_step(journal, &mut record, &data);
+                return self.closed_step(journal, &mut record, p, &data);
             }
             // An accepted step waits for its receipt. On this network a lookup does not tell a
             // pending transaction from one that the network never accepted.
@@ -223,9 +239,24 @@ impl Provider {
         };
         let warnings = entries.as_ref().map(expiry_warning).unwrap_or_default();
         if !possibly_sent {
+            // An endpoint of another network gets no signed bytes, and the record says nothing
+            // of a send to it. A step that possibly left asked before its lookup.
+            self.transport_network()?;
             // Recorded as possibly sent before the bytes leave.
             record.sent = Progress::PossiblySent;
             save(journal, &record)?;
+        }
+        // The check and the write took time: the bound is read once more before the bytes
+        // leave. Nothing left in this pass.
+        if clock() >= expires_at {
+            if possibly_sent {
+                record.closed = true;
+                save(journal, &record)?;
+                return Ok(pass(OwnerStepState::Pending));
+            }
+            record.sent = Progress::NotSent;
+            save(journal, &record)?;
+            return Err(step_expired());
         }
         match self.send_owner(&data) {
             Ok(Status::Submitted) => record.sent = Progress::Accepted,
@@ -261,17 +292,31 @@ impl Provider {
         })
     }
 
+    /// The step's receipt, for a pass. A lookup that fails is an uncertain error, whether the
+    /// endpoint gave no reply or a reply that is no valid answer; an endpoint that gave no
+    /// answer keeps its code.
+    fn receipt_in_pass(&self, p: &OwnerSigned, data: &OwnerSignedData) -> Result<Option<Receipt>> {
+        rpc::receipt_by_hash(
+            self.rpc(),
+            &data.original.network,
+            &data.original.transaction_hash,
+        )
+        .map_err(uncertain_read)?
+        .map(|r| Ok(Receipt(packet(p.network(), &r)?)))
+        .transpose()
+    }
+
     /// A step that possibly left, is past its time bound and has no receipt: the sequence proof
-    /// ends it as lapsed; a used number is kept, and a later lookup without a record of the
-    /// step ends it without a result; anything else leaves it pending.
+    /// ends it as lapsed; a used number, or a source account that is gone, is kept, and a later
+    /// lookup without a record of the step ends it without a result; a record of the step that
+    /// the proof's own lookup found is read as its receipt; anything else leaves it pending.
     fn closed_step(
         &self,
         journal: &mut dyn OwnerStepJournal,
         record: &mut StepRecord,
+        p: &OwnerSigned,
         data: &OwnerSignedData,
     ) -> Result<OwnerStepPass> {
-        // What an endpoint of another network holds or lacks ends nothing.
-        self.transport_network()?;
         let end = rpc::owner_step_end(self.rpc(), &data.original, record.used_at)
             .map_err(uncertain_read)?;
         Ok(pass(match end {
@@ -294,6 +339,11 @@ impl Provider {
                 }
                 OwnerStepState::Pending
             }
+            // The network holds a record of the step now: its receipt is the step's result.
+            rpc::StepEnd::Recorded => match self.receipt_in_pass(p, data)? {
+                Some(receipt) => OwnerStepState::Settled(receipt),
+                None => OwnerStepState::Pending,
+            },
             rpc::StepEnd::Open => OwnerStepState::Pending,
         }))
     }

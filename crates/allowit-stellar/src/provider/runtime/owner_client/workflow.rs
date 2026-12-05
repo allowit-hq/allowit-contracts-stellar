@@ -1155,7 +1155,11 @@ impl OwnerClient {
                     clock()?,
                     true,
                 )
-                .map_err(submit_refusal)?;
+                .map_err(|refused| {
+                    // A refusal can carry the notices too, as the answer of a pending step.
+                    report_warnings(refusal_warnings(&refused));
+                    submit_refusal(refused)
+                })?;
             report_warnings(&response["warnings"]);
             if response["transactionHash"] != native::hex(&hash)
                 || response["status"] != "confirmed"
@@ -2433,6 +2437,13 @@ fn warning_lines(warnings: &Value) -> Vec<String> {
         .map(|message| format!("Warning: {message}"))
         .collect()
 }
+/// The notices that a refusal of the server carries in its details, or none.
+fn refusal_warnings(refused: &Error) -> &Value {
+    refused
+        .details
+        .as_ref()
+        .map_or(&Value::Null, |details| &details["warnings"])
+}
 /// Report the notices of a server reply to the owner ([`warning_lines`]).
 fn report_warnings(warnings: &Value) {
     for line in warning_lines(warnings) {
@@ -2545,6 +2556,12 @@ mod submit_refusal_tests {
         for none in [Value::Null, json!({}), json!("soon"), json!([])] {
             assert!(warning_lines(&none).is_empty(), "{none}");
         }
+        // The answer of a pending step carries its notices in the details of the refusal.
+        let mut noticed = Error::refused(409, "owner_transaction_pending", "pending");
+        assert!(warning_lines(refusal_warnings(&noticed)).is_empty());
+        noticed.details =
+            Some(json!({"warnings":[{"code":"wallet_expires_soon","message":"Soon"}]}));
+        assert_eq!(warning_lines(refusal_warnings(&noticed)), ["Warning: Soon"]);
         // A pending transaction is a typed answer that stays uncertain.
         let pending = submit_refusal(Error::refused(
             409,
