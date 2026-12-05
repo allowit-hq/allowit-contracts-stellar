@@ -997,6 +997,27 @@ impl Provider {
     fn rpc(&self) -> &dyn rpc::Rpc {
         self.runtime.rpc()
     }
+    /// Refuse a transport that serves another network than this provider's: what such an endpoint
+    /// holds or lacks says nothing about this network. A reply that names another network is a
+    /// configuration error. A reply that names no network establishes none: it is an uncertain
+    /// error, as a call without a reply is.
+    fn transport_network(&self) -> Result<()> {
+        let expected = checked(native::passphrase(&self.network))?;
+        let reply = self
+            .rpc()
+            .call("getNetwork", serde_json::json!({}))
+            .map_err(uncertain_read)?;
+        match reply["passphrase"].as_str() {
+            Some(served) if served == expected => Ok(()),
+            Some(served) if !served.is_empty() => {
+                Err(Error::config("Runtime transport network differs"))
+            }
+            // No passphrase, or an empty one, names no network.
+            _ => Err(Error::uncertain(
+                "The runtime transport named no network; the read decides nothing",
+            )),
+        }
+    }
     /// The vault's value of `shares` in asset units. The read simulates from an account that
     /// exists: the sending account of a policy wallet, or the keypair wallet itself. The server's
     /// refusal to give a sending account (an answer with its status: a pool whose accounts are
@@ -1234,6 +1255,12 @@ fn transport_error(text: String) -> Error {
     }
     uncertain
 }
+/// A read that failed after the caller's input was checked: an uncertain error, whether the
+/// transport gave no reply or the reply is no valid answer. An endpoint that gave no answer keeps
+/// its code.
+fn uncertain_read(text: String) -> Error {
+    transport_error(text)
+}
 /// The rail's answer to an exit of the lifetime read at a preparation, by the exit's class
 /// alone (the table of [`rpc::owner_observation::Class`]).
 fn at_preparation(read: rpc::owner_observation::ReadExit) -> Error {
@@ -1363,11 +1390,7 @@ impl crate::host::vendors::RuntimeProvider for Provider {
         snapshot_from(&c.network, live)
     }
     fn current_height(&self) -> Result<u64> {
-        if checked(self.rpc().call("getNetwork", serde_json::json!({})))?["passphrase"].as_str()
-            != Some(checked(native::passphrase(&self.network))?)
-        {
-            return Err(Error::config("Runtime transport network differs"));
-        }
+        self.transport_network()?;
         checked(self.rpc().call("getLatestLedger", serde_json::json!({})))?["sequence"]
             .as_u64()
             .filter(|v| *v > 0)
@@ -2412,17 +2435,31 @@ impl crate::host::vendors::RuntimeProvider for Provider {
             since,
         )
     }
-    /// A keypair wallet closes by merging its account away: it is closed when its account is
-    /// gone from its own network, which the transport is checked to serve. A policy wallet never
-    /// closes.
-    fn wallet_closed(&self, i: &Installation) -> Result<bool> {
+    /// A keypair wallet closes by merging its account away. One reply of the wallet's own
+    /// network, which the transport is checked to serve, decides: it holds the account's entry or
+    /// none, and it names the ledger of the state that it read. The wallet is closed at that
+    /// ledger when the reply holds no entry and the ledger is at or after `since`; it is present
+    /// when the reply holds the entry at such a ledger. A reply of a ledger before `since` is an
+    /// endpoint that trails what the caller knows, and it decides nothing. The rail reads no head
+    /// and reads once: it does not ask again. That reply and a read that fails are uncertain
+    /// errors, never an absence. A policy wallet never closes.
+    fn wallet_closed(&self, i: &Installation, since: u64) -> Result<Option<u64>> {
         let c = self.config(i)?;
         if c.route != WalletRoute::Native {
-            return Ok(false);
+            return Ok(None);
         }
         // An account that is absent from another network says nothing.
-        self.current_height()?;
-        Ok(checked(rpc::find_account(self.rpc(), &c.wallet))?.is_none())
+        self.transport_network()?;
+        // The wallet's address is the caller's own input: only it is a configuration error.
+        checked(native::account_key(&c.wallet))?;
+        // Every other failure of the one read is uncertain: a call that got no reply, and a
+        // reply that is no valid answer for this account.
+        let (ledger, account) = rpc::account_at(self.rpc(), &c.wallet).map_err(uncertain_read)?;
+        let ledger = u64::from(ledger);
+        if ledger < since {
+            return Err(Error::uncertain(rpc::ACCOUNT_READ_TRAILS));
+        }
+        Ok(account.is_none().then_some(ledger))
     }
     /// A keypair wallet's close: every amount returns to the owner, every signer is removed and
     /// the account merges into the owner's account. A policy wallet does not close.
@@ -3930,9 +3967,10 @@ mod keypair_wallet_owner_tests {
                         account.balance = holdings.xlm;
                         account.num_sub_entries += holdings.other_entries;
                         let account = x::LedgerEntryData::Account(account);
-                        return Ok(
-                            serde_json::json!({"entries":[{"xdr":native::xdr(&account).unwrap()}]}),
-                        );
+                        return Ok(serde_json::json!({
+                            "latestLedger": 120,
+                            "entries": [{"xdr": native::xdr(&account).unwrap()}],
+                        }));
                     }
                 }
                 Some(x::LedgerKey::Trustline(key)) => {
@@ -4116,7 +4154,7 @@ mod keypair_wallet_owner_tests {
     /// closed when its account is gone.
     #[test]
     fn a_keypair_wallet_closes_and_reads_closed_once_its_account_is_gone() {
-        let (c, _, provider, installation) = fixture();
+        let (c, ledger, provider, installation) = fixture();
         let close = provider
             .prepare_close(&installation, 100_000, 86_401)
             .unwrap();
@@ -4125,21 +4163,25 @@ mod keypair_wallet_owner_tests {
         // clock, and a limit below the minimum fee of its operations prepares nothing.
         assert_eq!(close.info().unwrap().expires_at, 86_701);
         assert!(provider.prepare_close(&installation, 100, 86_401).is_err());
-        assert!(!provider.wallet_closed(&installation).unwrap());
+        // The fixture's ledger answers at ledger 120 and holds the account: the wallet is
+        // present for a caller that knows it at that ledger or before.
+        assert_eq!(provider.wallet_closed(&installation, 120).unwrap(), None);
         /// An endpoint of the network `0` that answers a read of the account `2` with `1`, and
-        /// of no other account: after a close the owner's account is still there.
-        struct Gone(&'static str, serde_json::Value, String);
+        /// of no other account: after a close the owner's account is still there. It keeps the
+        /// name of every call.
+        struct Gone(&'static str, serde_json::Value, String, Mutex<Vec<String>>);
         impl rpc::Rpc for Gone {
             fn call(
                 &self,
                 method: &str,
                 params: serde_json::Value,
             ) -> native::Result<serde_json::Value> {
+                self.3.lock().unwrap().push(method.to_owned());
                 match method {
                     "getNetwork" => {
                         Ok(serde_json::json!({"passphrase": native::passphrase(self.0)?}))
                     }
-                    "getLatestLedger" => Ok(serde_json::json!({"sequence": 120})),
+                    "getLatestLedger" => Ok(serde_json::json!({"sequence": 125})),
                     "getLedgerEntries" if params["keys"] == serde_json::json!([self.2]) => {
                         Ok(self.1.clone())
                     }
@@ -4161,40 +4203,88 @@ mod keypair_wallet_owner_tests {
         } else {
             panic!("the fixture is on Testnet")
         };
-        // The endpoint finds no account: an empty list, or no list beside its ledger.
+        let endpoint = |network: &'static str, reply: &serde_json::Value| {
+            let calls = Arc::new(Gone(
+                network,
+                reply.clone(),
+                wallet.clone(),
+                Mutex::new(Vec::new()),
+            ));
+            (Provider::from_rpc(&c.network, calls.clone()), calls)
+        };
+        // The endpoint finds no account at ledger 120: an empty list, or no list beside its
+        // ledger. For a caller that knows the wallet at that ledger or before, the wallet is
+        // closed at the reply's ledger, not at the endpoint's head (125), which the rail does
+        // not read: one reply decides, after the check of the endpoint's network.
         let empty = serde_json::json!({"latestLedger": 120, "entries": []});
         for found_none in [
             empty.clone(),
             serde_json::json!({"latestLedger": 120}),
             serde_json::json!({"latestLedger": 120, "entries": null}),
         ] {
-            let gone = Provider::from_rpc(
-                &c.network,
-                Arc::new(Gone(network, found_none, wallet.clone())),
-            );
-            assert!(gone.wallet_closed(&installation).unwrap());
+            for since in [0, 100, 120] {
+                let (gone, calls) = endpoint(network, &found_none);
+                assert_eq!(
+                    gone.wallet_closed(&installation, since).unwrap(),
+                    Some(120),
+                    "{found_none} {since}"
+                );
+                assert_eq!(
+                    *calls.3.lock().unwrap(),
+                    ["getNetwork", "getLedgerEntries"],
+                    "{found_none} {since}"
+                );
+            }
         }
-        // A reply with neither a list nor a ledger is no answer.
-        for malformed in [serde_json::json!({}), serde_json::json!({"entries": 1})] {
-            let unread = Provider::from_rpc(
-                &c.network,
-                Arc::new(Gone(network, malformed, wallet.clone())),
+        // A reply of a ledger before the one that the caller knows the wallet at is an endpoint
+        // that trails: it decides nothing, whether it holds the account or not. The error is
+        // uncertain, never "closed" and never "present", and the rail does not read again.
+        let held = rpc::Rpc::call(
+            &*ledger,
+            "getLedgerEntries",
+            serde_json::json!({"keys": [wallet]}),
+        )
+        .unwrap();
+        assert_eq!(held["latestLedger"], 120);
+        for reply in [&empty, &held] {
+            let (trailing, calls) = endpoint(network, reply);
+            let undecided = trailing.wallet_closed(&installation, 121).unwrap_err();
+            assert_eq!(undecided.message, rpc::ACCOUNT_READ_TRAILS);
+            assert_eq!(undecided.code, Error::uncertain("").code);
+            assert_eq!(*calls.3.lock().unwrap(), ["getNetwork", "getLedgerEntries"]);
+        }
+        // The same reply that holds the account shows the wallet present for a caller that
+        // knows it at the reply's ledger.
+        assert_eq!(
+            endpoint(network, &held)
+                .0
+                .wallet_closed(&installation, 120)
+                .unwrap(),
+            None
+        );
+        // A reply without its ledger is no answer, with or without a list: an uncertain error.
+        for malformed in [
+            serde_json::json!({}),
+            serde_json::json!({"entries": 1}),
+            serde_json::json!({"entries": []}),
+            serde_json::json!({"latestLedger": 0, "entries": []}),
+        ] {
+            let unread = endpoint(network, &malformed).0;
+            assert_eq!(
+                unread.wallet_closed(&installation, 100).unwrap_err().code,
+                Error::uncertain("").code,
+                "{malformed}"
             );
-            assert!(unread.wallet_closed(&installation).is_err());
         }
         // The wallet is gone, and its resources say so.
-        let gone = Provider::from_rpc(
-            &c.network,
-            Arc::new(Gone(network, empty.clone(), wallet.clone())),
-        );
+        let gone = endpoint(network, &empty).0;
         assert!(!gone.resources(&installation).unwrap().wallet_present);
         // An account that is absent from another network says nothing about this wallet, and no
         // close is prepared from another network's state: the transport's network is refused
         // before any account is read.
-        let elsewhere =
-            Provider::from_rpc(&c.network, Arc::new(Gone("stellar:pubnet", empty, wallet)));
+        let (elsewhere, calls) = endpoint("stellar:pubnet", &empty);
         for refused in [
-            elsewhere.wallet_closed(&installation).map(drop),
+            elsewhere.wallet_closed(&installation, 100).map(drop),
             elsewhere
                 .prepare_close(&installation, 100_000, 86_401)
                 .map(drop),
@@ -4202,6 +4292,35 @@ mod keypair_wallet_owner_tests {
             assert_eq!(
                 refused.unwrap_err().message,
                 "Runtime transport network differs"
+            );
+        }
+        assert_eq!(*calls.3.lock().unwrap(), ["getNetwork", "getNetwork"]);
+        /// An endpoint whose `getNetwork` reply is `0`.
+        struct Unnamed(serde_json::Value);
+        impl rpc::Rpc for Unnamed {
+            fn call(
+                &self,
+                method: &str,
+                _: serde_json::Value,
+            ) -> native::Result<serde_json::Value> {
+                match method {
+                    "getNetwork" => Ok(self.0.clone()),
+                    _ => Err(format!("Unexpected call {method}")),
+                }
+            }
+        }
+        // A reply that names no network establishes none: an uncertain error, and no account is
+        // read.
+        for names_none in [
+            serde_json::json!({}),
+            serde_json::json!({"passphrase": ""}),
+            serde_json::json!({"passphrase": 7}),
+        ] {
+            let unnamed = Provider::from_rpc(&c.network, Arc::new(Unnamed(names_none.clone())));
+            assert_eq!(
+                unnamed.wallet_closed(&installation, 100).unwrap_err().code,
+                Error::uncertain("").code,
+                "{names_none}"
             );
         }
         // The same for the wallet's resources and for every owner step that is prepared from the
@@ -6814,7 +6933,7 @@ mod owner_steps {
             super::super::server_owner::configuration(NETWORK, &serde_json::to_vec(&c).unwrap())
                 .unwrap();
         let i = super::installation(&configuration);
-        assert!(!provider(&steps).wallet_closed(&i).unwrap());
+        assert_eq!(provider(&steps).wallet_closed(&i, 1).unwrap(), None);
         assert!(provider(&steps).prepare_close(&i, 100_000, NOW).is_err());
         assert!(steps.calls.lock().unwrap().is_empty());
     }

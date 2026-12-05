@@ -173,6 +173,26 @@ pub fn find_account(rpc: &dyn Rpc, address: &str) -> Result<Option<AccountState>
     }
     account_from_response(&value, address).map(Some)
 }
+/// A reply of an account read names a ledger before the one that the caller knows the account
+/// at: the endpoint trails, and the reply decides nothing.
+pub const ACCOUNT_READ_TRAILS: &str = "The network answered the read of the wallet account from a ledger before the one that the caller last knows the wallet at. The read decides nothing; read again.";
+/// One read of an account with the ledger of the reply: the account as that one reply holds it,
+/// or `None` when the reply holds no entry for it. The reply states its ledger in both cases, and
+/// a reply without a valid ledger is a failed read. The answer is of that ledger alone: it says
+/// nothing of an earlier or a later one.
+pub fn account_at(rpc: &dyn Rpc, address: &str) -> Result<(u32, Option<AccountState>)> {
+    let key = LedgerKey::Account(LedgerKeyAccount {
+        account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(account_key(
+            address,
+        )?))),
+    });
+    let value = rpc.call("getLedgerEntries", json!({"keys":[xdr(&key)?]}))?;
+    let ledger = owner_observation::ledger(&value["latestLedger"])?;
+    if account_entry(&value)?.is_none() {
+        return Ok((ledger, None));
+    }
+    account_from_response(&value, address).map(|account| (ledger, Some(account)))
+}
 /// The one entry of a `getLedgerEntries` reply for one account key, or `None` when the reply
 /// holds no entry. Only a well-formed reply establishes an absence: a valid ledger with an empty
 /// list, or with no list. More than one entry for the one key, an empty reply without a valid
