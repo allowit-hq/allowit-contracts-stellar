@@ -19,6 +19,15 @@
 
 `owner-sign` signs only a transaction whose hash equals the reviewed `step.hash`, only before `step.expiresAt`, and only when the step is what the owner asked for: `intent` is Core's `OwnerIntent`, which the host fills from its page (the owner's own input and the policy record that the page shows) and never from the step. A transaction step without an intent is not signed. See [The check against the owner's intent](#the-check-against-the-owners-intent). `expected` binds an `approve_policy` message step to the policy that the page reviewed. `wallet-sign-in` signs only a CAIP-122 message whose first line names the current site and whose second line is the wallet account. `owner-answer` signs only an owner review answer message of the element's network, with the account `owner`, and shows the fields of that message: the decision question with its score, or the lookup that failed; `signature` is the SEP-53 message signature as base64. The API of the Varial wallet extension (formerly Freighter; its package is still `@stellar/freighter-api`) loads on the first signing click.
 
+`wallet-sign-in` signs only the server's whole sign-in message. Before the wallet opens, the package's full
+challenge check (`stellarSignInChallengeTimes`) holds the text: the current site's host, the wallet account, the
+sign-in statement, the site's origin, version 1, a nonce and the two times, with no other text. The element gets the
+message alone, so the nonce (64 lowercase hexadecimal digits) and the expiry are those of the message's own last
+lines. The message must be inside its time: issued no later than five minutes after the browser's clock, not expired,
+and valid for five minutes at most. A message with any other text has the code
+`sign_in_expired` and the wallet gets no request. The same check runs again when the wallet has connected, and holds
+the text to the account that the wallet connected.
+
 The detail of `allowit-error` is `{code, message}`. `code` is a code of Allowit's error catalogue (`errorEntry` of
 `@allowit/core`), and the message says what happened and what the owner does next. An element names a code only for a
 refusal that this package made itself (`StepRefusal` in `refusal.ts`): `sign_in_expired`, `owner_transaction_expired`,

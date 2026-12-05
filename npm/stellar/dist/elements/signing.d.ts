@@ -33,8 +33,6 @@ export declare function signedPayloadValid(signed: string, network: string, hash
  */
 export type SignedPayloadProblem = 'unreadable' | 'other_transaction' | 'no_owner_signature';
 export declare function signedPayloadProblem(signed: string, network: string, hash: string, owner: string): Promise<SignedPayloadProblem | null>;
-/** CAIP-122 sign-in text: the first line names this site, the second line is the signing account. */
-export declare function signInMessageFor(message: string, address: string, host: string): boolean;
 /**
  * The check that every transaction step passes before the wallet opens: the step is the owner's request. The host
  * says what the owner asked for in `data.intent` (Core's `OwnerIntent`), from the owner's own input on its page; a step

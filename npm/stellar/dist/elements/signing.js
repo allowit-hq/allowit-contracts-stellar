@@ -54,11 +54,6 @@ export async function signedPayloadProblem(signed, network, hash, owner) {
         return 'unreadable';
     }
 }
-/** CAIP-122 sign-in text: the first line names this site, the second line is the signing account. */
-export function signInMessageFor(message, address, host) {
-    const lines = message.split('\n');
-    return lines.length > 2 && lines[0].startsWith(`${host} wants you to sign in with your `) && lines[0].endsWith(' account:') && lines[1] === address;
-}
 /**
  * The check that every transaction step passes before the wallet opens: the step is the owner's request. The host
  * says what the owner asked for in `data.intent` (Core's `OwnerIntent`), from the owner's own input on its page; a step
@@ -120,7 +115,11 @@ export function walletSignInElement() {
                 try {
                     if (!id || (message != null && typeof message !== 'string'))
                         throw refusal('sign_in_expired', 'The sign-in request is invalid. Start the sign-in again.');
-                    const { connectWallet, signWalletMessage } = await import('./wallet.js');
+                    const { checkSignIn, connectWallet, signInWithWallet } = await import('./wallet.js');
+                    // The package's full challenge check runs before the wallet opens: the wallet is asked for nothing when
+                    // the message is any other text than the server's whole sign-in text for this site, inside its time.
+                    if (message != null)
+                        checkSignIn(message);
                     const address = await connectWallet(id);
                     phase = 'wallet_signing_failed';
                     if (message == null) {
@@ -128,9 +127,8 @@ export function walletSignInElement() {
                         emit(this, 'allowit-signed-in', { address });
                         return;
                     }
-                    if (!signInMessageFor(message, address, location.host))
-                        throw refusal('sign_in_expired', 'The sign-in message does not match this site and account, so it was not signed. Start the sign-in again.');
-                    const signature = await signWalletMessage(message, address, id);
+                    // The same check holds the text to the account that the wallet connected, before the wallet signs.
+                    const signature = await signInWithWallet(message, address, id);
                     status.textContent = '';
                     emit(this, 'allowit-signed-in', { address, signature });
                 }
