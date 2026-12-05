@@ -9,9 +9,10 @@ export declare function signWalletMessage(message: string, address: string, netw
  */
 export declare function checkSignIn(message: string): void;
 /**
- * The signature of the server's sign-in message. The same full check (`validateChallenge`) holds the whole text to
- * the account that the wallet connected, before the wallet is asked to sign: a message for another account, or with
- * any other text, is not signed.
+ * The signature of the server's sign-in message. `checkSignIn` runs first, so a caller that connected no wallet
+ * opens none for another text. The same full check (`validateChallenge`) then holds the whole text to the account
+ * that the wallet connected, at the time of the signature: a message for another account, with any other text, or
+ * that ran out while the wallet opened, is not signed.
  */
 export declare function signInWithWallet(message: string, address: string, network: string): Promise<string>;
 export declare function signWalletTransaction(payload: string, owner: string, network: string): Promise<string>;

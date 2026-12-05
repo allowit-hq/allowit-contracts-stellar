@@ -27,8 +27,11 @@ const owner = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 7)), address = owner.p
 const origin = 'https://app.example.test', host = 'app.example.test', listeners = new Set();
 /** Every message that the wallet was asked to sign, and every request that the wallet got. */
 const asked = [], requests = [];
+/** What the wallet does when the page asks for access, for a case that needs it. */
+let onAccess = null;
 globalThis.window = {location: {origin, host}, postMessage(request) {
   requests.push(request.type);
+  if (request.type === 'REQUEST_ACCESS') onAccess?.();
   const value = request.type === 'REQUEST_ACCESS' || request.type === 'REQUEST_PUBLIC_KEY' ? {publicKey: address}
     : request.type === 'REQUEST_NETWORK_DETAILS' ? {networkDetails: {network: 'TESTNET', networkUrl: '', networkPassphrase: Networks.TESTNET}}
     : request.type === 'REQUEST_ALLOWED_STATUS' ? {isAllowed: true}
@@ -113,7 +116,7 @@ test('a sign-in message outside its time is not signed', async () => {
   const now = Date.now();
   const cases = {
     'expired': challenge({issued: now - 301_000}),
-    'issued after this clock': challenge({issued: now + 90_000}),
+    'issued more than five minutes after this clock': challenge({issued: now + 400_000}),
     'valid for longer than five minutes': challenge({lifetime: 3_600_000}),
     'an expiry before its issue': challenge({issued: now + 10_000, lifetime: -60_000}),
     'a time that is no time': challenge().replace(/Issued At: [^\n]*/, 'Issued At: now'),
@@ -122,4 +125,23 @@ test('a sign-in message outside its time is not signed', async () => {
     const answer = await press(message);
     assert.deepEqual([answer.type, answer.detail?.code, answer.signed, answer.requests], ['allowit-error', 'sign_in_expired', [], []], name);
   }
+});
+
+test('the server\'s clock can differ from the browser\'s by minutes', async () => {
+  // A message issued a minute after this clock, and one issued four minutes before it, are signed.
+  for (const issued of [Date.now() + 60_000, Date.now() - 240_000]) {
+    const message = challenge({issued});
+    const answer = await press(message);
+    assert.deepEqual([answer.type, answer.signed], ['allowit-signed-in', [message]], JSON.stringify(answer.detail));
+  }
+});
+
+test('a message that runs out while the owner opens the wallet is not signed', async () => {
+  const clock = Date.now;
+  onAccess = () => {const later = clock() + 301_000; Date.now = () => later;};
+  try {
+    const answer = await press(challenge());
+    assert.deepEqual([answer.type, answer.detail?.code, answer.signed], ['allowit-error', 'sign_in_expired', []]);
+    assert.ok(answer.requests.includes('REQUEST_ACCESS') && !answer.requests.includes('SUBMIT_BLOB'));
+  } finally {Date.now = clock; onAccess = null;}
 });

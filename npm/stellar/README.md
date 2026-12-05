@@ -22,10 +22,11 @@
 `wallet-sign-in` signs only the server's whole sign-in message. Before the wallet opens, the package's full
 challenge check (`stellarSignInChallengeTimes`) holds the text: the current site's host, the wallet account, the
 sign-in statement, the site's origin, version 1, a nonce and the two times, with no other text. The element gets the
-message alone, so the nonce and the expiry are those of the message's own last lines. The times must admit this clock:
-issued by now, not expired, and valid for five minutes at most. A message with any other text has the code
-`sign_in_expired` and the wallet gets no request. The same check then holds the text to the account that the wallet
-connected.
+message alone, so the nonce (64 lowercase hexadecimal digits) and the expiry are those of the message's own last
+lines. The message must be inside its time: issued no later than five minutes after the browser's clock, not expired,
+and valid for five minutes at most. A message with any other text has the code
+`sign_in_expired` and the wallet gets no request. The same check runs again when the wallet has connected, and holds
+the text to the account that the wallet connected.
 
 The detail of `allowit-error` is `{code, message}`. `code` is a code of Allowit's error catalogue (`errorEntry` of
 `@allowit/core`), and the message says what happened and what the owner does next. An element names a code only for a

@@ -2,9 +2,15 @@
 import { connectStellarWallet, signStellarTransaction, stellarSignInChallengeTimes } from '../stellar-wallet.js';
 import { refusal } from '../refusal.js';
 const open = new Map();
-/** The longest time that a sign-in message is valid, and how far its issue time may be ahead of this clock. */
-const SIGN_IN_LIFETIME_MS = 300_000, SIGN_IN_SKEW_MS = 30_000;
-/** The times of a sign-in message that the elements admit: issued by now, not expired, valid for five minutes at most. */
+/**
+ * The longest time that a sign-in message is valid, and how far its issue time may be after this clock. The server
+ * issues a message at its own time: a browser clock that is up to five minutes behind the server still signs in.
+ */
+const SIGN_IN_LIFETIME_MS = 300_000, SIGN_IN_SKEW_MS = 300_000;
+/**
+ * The times of a sign-in message that the elements admit: issued no later than five minutes after this clock, not
+ * expired, and valid for five minutes at most.
+ */
 function admitted(times) {
     const now = Date.now();
     return times.issuedAt <= now + SIGN_IN_SKEW_MS && times.expiresAt > now && times.expiresAt > times.issuedAt && times.expiresAt - times.issuedAt <= SIGN_IN_LIFETIME_MS;
@@ -43,11 +49,13 @@ export function checkSignIn(message) {
         throw refusal('sign_in_expired', 'The sign-in challenge is invalid or expired. Start the sign-in again.');
 }
 /**
- * The signature of the server's sign-in message. The same full check (`validateChallenge`) holds the whole text to
- * the account that the wallet connected, before the wallet is asked to sign: a message for another account, or with
- * any other text, is not signed.
+ * The signature of the server's sign-in message. `checkSignIn` runs first, so a caller that connected no wallet
+ * opens none for another text. The same full check (`validateChallenge`) then holds the whole text to the account
+ * that the wallet connected, at the time of the signature: a message for another account, with any other text, or
+ * that ran out while the wallet opened, is not signed.
  */
 export async function signInWithWallet(message, address, network) {
+    checkSignIn(message);
     const wallet = open.get(address) ?? await connectStellarWallet(network, admitted);
     if (wallet.address !== address)
         throw refusal('wallet_wrong_account', 'The wallet connected another account than the account of this sign-in. Select that account in the wallet, then sign in again.');
