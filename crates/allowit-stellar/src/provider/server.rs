@@ -9,6 +9,7 @@ use crate::{self as native, PreparedOperation, SignedOperation, WalletConfig, Wa
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
+mod owner_pass;
 
 fn checked<T>(r: native::Result<T>) -> Result<T> {
     r.map_err(crate::provider::failure)
@@ -1088,7 +1089,10 @@ impl Provider {
     /// A wallet that runs other code than the code that Allowit installed is judged by its
     /// instance alone, from the same reply: the liveness of the code that its owner installed
     /// is not read, and the step goes out as it does today.
-    fn live_at_send(&self, c: &WalletConfig) -> Result<()> {
+    fn live_at_send(
+        &self,
+        c: &WalletConfig,
+    ) -> Result<Option<rpc::owner_observation::LifetimeEntries>> {
         use rpc::owner_observation::{LifetimeRead, lifetime_read};
         let lapsed = || {
             // A text that `problem` names `contract_expired` too. It is of this attempt: the
@@ -1101,19 +1105,88 @@ impl Provider {
         match lifetime_read(self.rpc(), &c.network, &c.wallet, &c.module_digest) {
             Ok(LifetimeRead::Entries(l)) => {
                 if l.instance_live && l.code_live {
-                    Ok(())
+                    Ok(Some(l))
                 } else {
                     Err(lapsed())
                 }
             }
             Ok(LifetimeRead::OtherExecutable { instance_live }) => {
                 if instance_live {
-                    Ok(())
+                    Ok(None)
                 } else {
                     Err(lapsed())
                 }
             }
             Err(read) => Err(at_send(read)),
+        }
+    }
+    /// The checks of a signed owner step before a send, as
+    /// [`RuntimeProvider::validate_owner_signed`] states them: the time bound, then the liveness
+    /// of the contract wallet of `on`, then the time bound again after that read. Returns the
+    /// wallet's lifetime entries when the check read them.
+    fn checked_at_send(
+        &self,
+        data: &OwnerSignedData,
+        on: Option<&Installation>,
+        now: u64,
+    ) -> Result<Option<rpc::owner_observation::LifetimeEntries>> {
+        let started = std::time::Instant::now();
+        let bound = |at: u64| {
+            if at >= data.original.expires_at {
+                return Err(Error::coded(
+                    OWNER_TRANSACTION_EXPIRED,
+                    "The owner step is at or past its time bound: it is not sent again.",
+                ));
+            }
+            Ok(())
+        };
+        bound(now)?;
+        let Some(installation) = on else {
+            return Ok(None);
+        };
+        // The installation is of this rail's network, as the step is.
+        let c = self.config(installation)?;
+        if c.route != WalletRoute::PolicyWallet
+            || checked(native::owner_intent::renews_lifetime(&data.original))?
+        {
+            return Ok(None);
+        }
+        let live = self.live_at_send(&c);
+        let spent = started.elapsed();
+        bound(
+            now.saturating_add(spent.as_secs())
+                .saturating_add(u64::from(spent.subsec_nanos() > 0)),
+        )?;
+        live
+    }
+    /// Send the signed owner step once, with no check: see
+    /// [`RuntimeProvider::broadcast_owner`] for what each answer of the network means.
+    fn send_owner(&self, data: &OwnerSignedData) -> Result<Status> {
+        let network = &data.original.network;
+        let hash = &data.original.transaction_hash;
+        match checked(rpc::send_transaction(
+            self.rpc(),
+            network,
+            owner_payload(data)?,
+        ))? {
+            rpc::Broadcast::Submitted => Ok(Status::Submitted),
+            rpc::Broadcast::Unknown => Ok(Status::SubmissionUnknown),
+            rpc::Broadcast::RetryLater => match rpc::receipt_by_hash(self.rpc(), network, hash) {
+                Ok(Some(_)) => Ok(Status::Submitted),
+                Ok(None) => Ok(Status::Prepared),
+                Err(_) => Ok(Status::SubmissionUnknown),
+            },
+            rpc::Broadcast::Rejected { error_result_xdr } => {
+                match rpc::receipt_by_hash(self.rpc(), network, hash) {
+                    Ok(Some(_)) => Ok(Status::Submitted),
+                    Ok(None) => Err(Error::config(format!(
+                        "Stellar rejected transaction {}: {}",
+                        native::hex(hash),
+                        error_result_xdr.as_deref().unwrap_or("no result")
+                    ))),
+                    Err(_) => Ok(Status::SubmissionUnknown),
+                }
+            }
         }
     }
     /// The lifetime of the contract wallet of `c` for a preparation: its entries when the
@@ -1913,15 +1986,6 @@ impl crate::host::vendors::RuntimeProvider for Provider {
         }
         checked(rpc::operation_lapsed(self.rpc(), &p))
     }
-    fn owner_lapsed(&self, hash: &[u8; 32], expires_at: u64, since: u64) -> Result<bool> {
-        self.current_height()?;
-        checked(rpc::owner_transaction_lapsed(
-            self.rpc(),
-            hash,
-            expires_at,
-            since,
-        ))
-    }
     /// What a receipt changes: the outcome by the wallet's custody, a keypair wallet's next nonce,
     /// a contract wallet's gas carry, counted gas and usage. See [`settlement_of`].
     fn settle_receipt(
@@ -2268,38 +2332,6 @@ impl crate::host::vendors::RuntimeProvider for Provider {
             ))? != rpc::CodeState::Live),
         }
     }
-    fn submit_owner<'a>(
-        &self,
-        p: &OwnerSigned,
-        retain: Box<dyn FnOnce(&OwnerSigned) -> Result<()> + 'a>,
-        poll: Poll,
-        now: u64,
-    ) -> Result<Receipt> {
-        self.network(p.network())?;
-        let data: OwnerSignedData = decode_packet(&p.0)?;
-        if now >= data.original.expires_at {
-            return self.observe_owner(p)?.ok_or_else(|| {
-                Error::uncertain(
-                    "Original owner result remains unknown. Retain its packet; do not replace it.",
-                )
-            });
-        }
-        retain(p)?;
-        let receipt = checked(self.runtime.send_and_poll(
-            &data.original.network,
-            owner_payload(&data)?,
-            crate::provider::runtime::Poll {
-                attempts: poll.attempts,
-                interval: poll.interval,
-            },
-        ))?;
-        checked(rpc::validate_receipt(
-            &receipt,
-            &data.original.network,
-            &data.original.transaction_hash,
-        ))?;
-        Ok(Receipt(packet(p.network(), &receipt)?))
-    }
     fn observe_owner(&self, p: &OwnerSigned) -> Result<Option<Receipt>> {
         self.network(p.network())?;
         let data: OwnerSignedData = decode_packet(&p.0)?;
@@ -2336,36 +2368,9 @@ impl crate::host::vendors::RuntimeProvider for Provider {
         on: Option<&Installation>,
         now: u64,
     ) -> Result<()> {
-        let started = std::time::Instant::now();
         self.network(p.network())?;
         let data: OwnerSignedData = decode_packet(&p.0)?;
-        let bound = |at: u64| {
-            if at >= data.original.expires_at {
-                return Err(Error::coded(
-                    OWNER_TRANSACTION_EXPIRED,
-                    "The owner step is at or past its time bound: it is not sent again.",
-                ));
-            }
-            Ok(())
-        };
-        bound(now)?;
-        let Some(installation) = on else {
-            return Ok(());
-        };
-        // The installation is of this rail's network, as the step is.
-        let c = self.config(installation)?;
-        if c.route != WalletRoute::PolicyWallet
-            || checked(native::owner_intent::renews_lifetime(&data.original))?
-        {
-            return Ok(());
-        }
-        let live = self.live_at_send(&c);
-        let spent = started.elapsed();
-        bound(
-            now.saturating_add(spent.as_secs())
-                .saturating_add(u64::from(spent.subsec_nanos() > 0)),
-        )?;
-        live
+        self.checked_at_send(&data, on, now).map(drop)
     }
     /// Send the signed owner step once, after [`Self::validate_owner_signed`]. A step that the
     /// network did not take now, by a rejection or by `TRY_AGAIN_LATER`, was sent before when
@@ -2379,34 +2384,10 @@ impl crate::host::vendors::RuntimeProvider for Provider {
         on: Option<&Installation>,
         now: u64,
     ) -> Result<Status> {
-        self.validate_owner_signed(p, on, now)?;
+        self.network(p.network())?;
         let data: OwnerSignedData = decode_packet(&p.0)?;
-        let network = &data.original.network;
-        let hash = &data.original.transaction_hash;
-        match checked(rpc::send_transaction(
-            self.rpc(),
-            network,
-            owner_payload(&data)?,
-        ))? {
-            rpc::Broadcast::Submitted => Ok(Status::Submitted),
-            rpc::Broadcast::Unknown => Ok(Status::SubmissionUnknown),
-            rpc::Broadcast::RetryLater => match rpc::receipt_by_hash(self.rpc(), network, hash) {
-                Ok(Some(_)) => Ok(Status::Submitted),
-                Ok(None) => Ok(Status::Prepared),
-                Err(_) => Ok(Status::SubmissionUnknown),
-            },
-            rpc::Broadcast::Rejected { error_result_xdr } => {
-                match rpc::receipt_by_hash(self.rpc(), network, hash) {
-                    Ok(Some(_)) => Ok(Status::Submitted),
-                    Ok(None) => Err(Error::config(format!(
-                        "Stellar rejected transaction {}: {}",
-                        native::hex(hash),
-                        error_result_xdr.as_deref().unwrap_or("no result")
-                    ))),
-                    Err(_) => Ok(Status::SubmissionUnknown),
-                }
-            }
-        }
+        self.checked_at_send(&data, on, now)?;
+        self.send_owner(&data)
     }
     /// `Submitted` when the network holds the step's transaction; otherwise `SubmissionUnknown`:
     /// a Stellar lookup does not tell a pending transaction from one that the network never
@@ -2425,15 +2406,44 @@ impl crate::host::vendors::RuntimeProvider for Provider {
             },
         )
     }
-    /// The proof of [`Self::owner_lapsed`] for the signed step's own hash and time bound.
-    fn owner_step_lapsed(&self, p: &OwnerSigned, since: u64) -> Result<bool> {
+    /// The sequence proof of the signed step ([`rpc::owner_step_end`]): a ledger closed after
+    /// the step's time bound, and the owner's account at that ledger or after it has a sequence
+    /// number below the step's. The proof reads the network now and needs no ledger of the
+    /// caller, so `since` is not read. A step whose number is used is not lapsed: `false`. A
+    /// read that fails or trails is an uncertain error.
+    fn owner_step_lapsed(&self, p: &OwnerSigned, _since: u64) -> Result<bool> {
         self.network(p.network())?;
         let data: OwnerSignedData = decode_packet(&p.0)?;
-        self.owner_lapsed(
-            &data.original.transaction_hash,
-            data.original.expires_at,
-            since,
+        self.transport_network()?;
+        Ok(
+            rpc::owner_step_end(self.rpc(), &data.original, None).map_err(uncertain_read)?
+                == rpc::StepEnd::Lapsed,
         )
+    }
+    /// One pass of the signed step over this rail's own journal record: see [`owner_pass`].
+    fn run_owner_step(
+        &self,
+        journal: &mut dyn OwnerStepJournal,
+        p: &OwnerSigned,
+        on: Option<&Installation>,
+        now: u64,
+    ) -> Result<OwnerStepPass> {
+        self.owner_pass(journal, p, on, now)
+    }
+    /// The notice of a contract wallet whose lifetime ends soon ([`owner_pass::SOON_LEDGERS`]),
+    /// from one read of its lifetime entries. A keypair wallet has no lifetime, and a wallet
+    /// that runs other code than the installation's is not judged: no notice.
+    fn owner_warnings(&self, i: &Installation) -> Result<Vec<Warning>> {
+        let c = self.config(i)?;
+        if c.route != WalletRoute::PolicyWallet {
+            return Ok(Vec::new());
+        }
+        use rpc::owner_observation::{LifetimeRead, lifetime_read};
+        match lifetime_read(self.rpc(), &c.network, &c.wallet, &c.module_digest) {
+            Ok(LifetimeRead::Entries(entries)) => Ok(owner_pass::expiry_warning(&entries)),
+            Ok(LifetimeRead::OtherExecutable { .. }) => Ok(Vec::new()),
+            Err(read) => Err(at_send(read)),
+        }
     }
     /// A keypair wallet closes by merging its account away. One reply of the wallet's own
     /// network, which the transport is checked to serve, decides: it holds the account's entry or
@@ -3890,18 +3900,19 @@ mod owner_carrier_tests {
         };
         let owner_signed = OwnerSigned(Packet::new("stellar:pubnet", &data, &PACKETS).unwrap());
         let retained = AtomicUsize::new(0);
-        let submitted = provider.submit_owner(
-            &owner_signed,
-            Box::new(|_| {
-                retained.fetch_add(1, Ordering::SeqCst);
+        /// A journal that counts each read and each write.
+        struct Counted<'a>(&'a AtomicUsize);
+        impl OwnerStepJournal for Counted<'_> {
+            fn load(&self) -> Result<Option<Vec<u8>>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            }
+            fn save(&mut self, _: &[u8]) -> Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
                 Ok(())
-            }),
-            Poll {
-                attempts: 1,
-                interval: std::time::Duration::ZERO,
-            },
-            1,
-        );
+            }
+        }
+        let submitted = provider.run_owner_step(&mut Counted(&retained), &owner_signed, None, 1);
         let observed = provider.observe_owner(&owner_signed);
         assert!(
             read.is_err(),
@@ -5620,6 +5631,9 @@ mod owner_steps {
         installed_until: u32,
         /// How long a read of the wallet's lifetime entries takes.
         entries_take: std::time::Duration,
+        /// The sequence number of the account that signs the steps, as a read of that account
+        /// gives it at ledger `entries_ledger`. The steps of these tests have the number 42.
+        owner_sequence: i64,
     }
     impl Steps {
         fn new() -> Self {
@@ -5643,6 +5657,7 @@ mod owner_steps {
                 running: None,
                 installed_until: 0,
                 entries_take: std::time::Duration::ZERO,
+                owner_sequence: 41,
             }
         }
         fn sent(&self) -> bool {
@@ -5734,6 +5749,17 @@ mod owner_steps {
                     let mut entries = Vec::new();
                     for key in params["keys"].as_array().unwrap() {
                         match native::read(key.as_str().unwrap())? {
+                            x::LedgerKey::Account(asked) => {
+                                let x::PublicKey::PublicKeyTypeEd25519(key) = asked.account_id.0;
+                                let mut state = crate::test_support::owner::fresh(
+                                    &native::account_for_public_key(&key.0),
+                                );
+                                state.sequence = self.owner_sequence;
+                                entries.push(
+                                    crate::test_support::owner::account_entry(&state)["entries"][0]
+                                        .clone(),
+                                )
+                            }
                             x::LedgerKey::ConfigSetting(asked)
                                 if asked.config_setting_id == x::ConfigSettingId::StateArchival =>
                             {
@@ -6167,8 +6193,8 @@ mod owner_steps {
         assert!(!unknown.sent() && !unread.sent());
     }
 
-    /// A signed step's identity is its transaction hash, and its lapse is proven by that hash
-    /// and its time bound.
+    /// A signed step's identity is its transaction hash, and its lapse is the sequence proof: a
+    /// ledger closed after its time bound, and the owner's account has a number below the step's.
     #[test]
     fn a_signed_step_names_its_hash_and_its_lapse() {
         let c = policy_wallet();
@@ -6183,13 +6209,13 @@ mod owner_steps {
                 data.original.expires_at
             )
         );
-        // The searched history holds ledger 20, and a ledger closed after the time bound.
+        // A ledger closed after the time bound, and the owner's account has the number 41,
+        // below the step's 42. The proof reads the network now: the caller's ledger is not read.
         let steps = Arc::new(Steps::new());
         assert!(provider(&steps).owner_step_lapsed(&step, 20).unwrap());
-        // A step prepared before the history that the endpoint keeps is not proven lapsed.
-        assert!(!provider(&steps).owner_step_lapsed(&step, 5).unwrap());
-        // The proof is of the step's own hash and its own time bound: a ledger that closed at
-        // the bound proves nothing, one that closed a second later does.
+        assert!(provider(&steps).owner_step_lapsed(&step, 5).unwrap());
+        // The proof looks up the step's own hash and reads its own time bound: a ledger that
+        // closed at the bound proves nothing, one that closed a second later does.
         let own = native::hex(&data.original.transaction_hash);
         assert_eq!(*steps.looked_up.lock().unwrap(), [own.clone(), own.clone()]);
         for (closed_at, lapsed) in [(info.expires_at, false), (info.expires_at + 1, true)] {
@@ -6203,6 +6229,25 @@ mod owner_steps {
             );
             assert_eq!(*steps.looked_up.lock().unwrap(), std::slice::from_ref(&own));
         }
+        // A step whose number is used did not lapse: it applied, or another transaction of the
+        // owner took the number.
+        for owner_sequence in [42, 43] {
+            let steps = Arc::new(Steps {
+                owner_sequence,
+                ..Steps::new()
+            });
+            assert!(!provider(&steps).owner_step_lapsed(&step, 20).unwrap());
+        }
+        // An account reply of a ledger before the lookup's latest ledger decides nothing.
+        let trailing = Arc::new(Steps {
+            entries_ledger: 119,
+            ..Steps::new()
+        });
+        let undecided = provider(&trailing)
+            .owner_step_lapsed(&step, 20)
+            .unwrap_err();
+        assert_eq!(undecided.message, rpc::STEP_END_TRAILS);
+        assert_eq!(undecided.code, Error::uncertain("").code);
     }
 
     /// With its installation, a step on a contract wallet is sent only while one read shows
@@ -6936,5 +6981,495 @@ mod owner_steps {
         assert_eq!(provider(&steps).wallet_closed(&i, 1).unwrap(), None);
         assert!(provider(&steps).prepare_close(&i, 100_000, NOW).is_err());
         assert!(steps.calls.lock().unwrap().is_empty());
+    }
+
+    /// The pass of a signed owner step over this rail's journal record (`owner_pass`).
+    mod pass {
+        use super::*;
+
+        /// A journal in memory: the record's bytes, the number of saves, and a switch that
+        /// makes every save fail.
+        #[derive(Default)]
+        struct Journal {
+            record: Option<Vec<u8>>,
+            saves: usize,
+            fails: bool,
+            /// An endpoint to watch, and the number of calls that it had taken at each save.
+            watched: Option<Arc<Steps>>,
+            saved_after: Vec<usize>,
+        }
+        impl OwnerStepJournal for Journal {
+            fn load(&self) -> Result<Option<Vec<u8>>> {
+                Ok(self.record.clone())
+            }
+            fn save(&mut self, record: &[u8]) -> Result<()> {
+                if self.fails {
+                    return Err(Error::config("the journal does not save"));
+                }
+                self.saves += 1;
+                self.record = Some(record.to_vec());
+                if let Some(steps) = &self.watched {
+                    self.saved_after.push(steps.calls.lock().unwrap().len());
+                }
+                Ok(())
+            }
+        }
+        impl Journal {
+            /// The record as the rail wrote it.
+            fn held(&self) -> serde_json::Value {
+                serde_json::from_slice(self.record.as_ref().expect("a record")).unwrap()
+            }
+            fn sent(&self) -> String {
+                self.held()["sent"].as_str().unwrap().to_owned()
+            }
+        }
+        /// One pass of `step` on the endpoint `steps` at `now`, with no installation.
+        fn run(
+            journal: &mut Journal,
+            steps: &Arc<Steps>,
+            step: &OwnerSigned,
+            now: u64,
+        ) -> Result<OwnerStepState> {
+            provider(steps)
+                .run_owner_step(journal, step, None, now)
+                .map(|pass| pass.state)
+        }
+        fn sends(steps: &Steps) -> usize {
+            let calls = steps.calls.lock().unwrap();
+            calls.iter().filter(|m| *m == "sendTransaction").count()
+        }
+        fn endpoint(change: impl FnOnce(&mut Steps)) -> Arc<Steps> {
+            let mut steps = Steps::new();
+            change(&mut steps);
+            Arc::new(steps)
+        }
+        /// An endpoint that holds the confirmed receipt of `step`.
+        fn holding(step: &OwnerSigned) -> Arc<Steps> {
+            endpoint(|s| {
+                s.holds = true;
+                s.receipt = confirmed(step);
+            })
+        }
+        /// The step's time bound: `NOW + 300`.
+        const BOUND: u64 = NOW + 300;
+
+        /// A step that never left is recorded as possibly sent before its bytes leave, takes
+        /// the network's answer, waits for its receipt without another send, and ends by its
+        /// receipt. A settled step answers its receipt again.
+        #[test]
+        fn a_step_is_recorded_before_it_leaves_and_followed_to_its_receipt() {
+            let step = funding(&policy_wallet());
+            // A journal that cannot save: the pass stops before the send.
+            let mut unsaved = Journal {
+                fails: true,
+                ..Journal::default()
+            };
+            let steps = endpoint(|_| {});
+            assert!(run(&mut unsaved, &steps, &step, NOW).is_err());
+            assert_eq!(sends(&steps), 0);
+
+            let mut journal = Journal::default();
+            let steps = endpoint(|_| {});
+            journal.watched = Some(steps.clone());
+            assert!(matches!(
+                run(&mut journal, &steps, &step, NOW),
+                Ok(OwnerStepState::Pending)
+            ));
+            // The first save came before any call of the endpoint, the second after the send.
+            assert_eq!(journal.saved_after, [0, 1]);
+            journal.watched = None;
+            // Two saves: "possibly sent" before the send, the network's answer after it.
+            assert_eq!(
+                (sends(&steps), journal.saves, journal.sent().as_str()),
+                (1, 2, "accepted")
+            );
+            // The accepted step waits for its receipt: a pass looks it up and sends nothing.
+            let waiting = endpoint(|_| {});
+            assert!(matches!(
+                run(&mut journal, &waiting, &step, NOW + 5),
+                Ok(OwnerStepState::Pending)
+            ));
+            assert_eq!(sends(&waiting), 0);
+            assert_eq!(waiting.looked_up.lock().unwrap().len(), 1);
+            // Its receipt ends it, and a later pass answers the receipt again.
+            for _ in 0..2 {
+                let settled = holding(&step);
+                let Ok(OwnerStepState::Settled(receipt)) =
+                    run(&mut journal, &settled, &step, NOW + 6)
+                else {
+                    panic!("the receipt ends the step")
+                };
+                assert_eq!(receipt.info().unwrap().status, Status::Confirmed);
+                assert_eq!(sends(&settled), 0);
+                assert_eq!(journal.sent(), "settled");
+            }
+            // A settled step whose receipt the network does not give now is an uncertain error.
+            let silent = endpoint(|_| {});
+            let unread = run(&mut journal, &silent, &step, NOW + 7).unwrap_err();
+            assert_eq!(unread.code, Error::uncertain("").code);
+            assert_eq!(sends(&silent), 0);
+        }
+
+        /// After an uncertain send the same bytes go out again only when a lookup answered and
+        /// holds no record of the step. A lookup that fails sends nothing, and the step stays
+        /// possibly sent.
+        #[test]
+        fn an_uncertain_send_goes_out_again_only_after_a_lookup_that_holds_nothing() {
+            let step = funding(&policy_wallet());
+            let mut journal = Journal::default();
+            // The send gets no reply: its outcome is not known.
+            let lost = endpoint(|s| s.send = None);
+            assert!(matches!(
+                run(&mut journal, &lost, &step, NOW),
+                Ok(OwnerStepState::Pending)
+            ));
+            assert_eq!(journal.sent(), "possiblySent");
+            // The lookup fails: nothing is sent.
+            let unread = endpoint(|s| s.reads_fail = true);
+            assert!(run(&mut journal, &unread, &step, NOW + 1).is_err());
+            assert_eq!(
+                (sends(&unread), journal.sent().as_str()),
+                (0, "possiblySent")
+            );
+            // The lookup holds the step's receipt: the step ended, and nothing is sent.
+            let mut settled_journal = Journal {
+                record: journal.record.clone(),
+                ..Journal::default()
+            };
+            let settled = holding(&step);
+            assert!(matches!(
+                run(&mut settled_journal, &settled, &step, NOW + 1),
+                Ok(OwnerStepState::Settled(_))
+            ));
+            assert_eq!(sends(&settled), 0);
+            // The lookup holds nothing: the same signed bytes go out once more.
+            let again = endpoint(|_| {});
+            assert!(matches!(
+                run(&mut journal, &again, &step, NOW + 2),
+                Ok(OwnerStepState::Pending)
+            ));
+            assert_eq!((sends(&again), journal.sent().as_str()), (1, "accepted"));
+            assert_eq!(
+                *again.sent_bytes.lock().unwrap(),
+                *lost.sent_bytes.lock().unwrap()
+            );
+        }
+
+        /// The answer of a send speaks for that send only. A network that does not take a step
+        /// that never left, or rejects it, leaves it not sent, and a later pass sends it. The
+        /// same answers after an uncertain send leave the step possibly sent.
+        #[test]
+        fn the_answer_of_a_send_speaks_for_that_send_only() {
+            let step = funding(&policy_wallet());
+            let mut journal = Journal::default();
+            let busy = endpoint(|s| s.send = Some("TRY_AGAIN_LATER"));
+            assert!(matches!(
+                run(&mut journal, &busy, &step, NOW),
+                Ok(OwnerStepState::NotSent)
+            ));
+            assert_eq!(journal.sent(), "notSent");
+            let rejecting = endpoint(|s| s.send = Some("ERROR"));
+            let rejected = run(&mut journal, &rejecting, &step, NOW + 1).unwrap_err();
+            assert!(rejected.message.starts_with("Stellar rejected transaction"));
+            assert_eq!((sends(&rejecting), journal.sent().as_str()), (1, "notSent"));
+            // After an uncertain send, neither answer makes the step "not sent".
+            let lost = endpoint(|s| s.send = None);
+            run(&mut journal, &lost, &step, NOW + 2).unwrap();
+            for status in ["TRY_AGAIN_LATER", "ERROR"] {
+                let later = endpoint(|s| s.send = Some(status));
+                let answer = run(&mut journal, &later, &step, NOW + 3);
+                assert_eq!(answer.is_err(), status == "ERROR", "{status}");
+                assert_eq!(
+                    (sends(&later), journal.sent().as_str()),
+                    (1, "possiblySent"),
+                    "{status}"
+                );
+            }
+        }
+
+        /// A step that never left and is at its time bound is refused for good, and the
+        /// journal holds nothing of it: the caller drops it. A step that possibly left is
+        /// closed at its bound before its lookup, also when the lookup fails, and a closed step
+        /// is never sent again, whatever a later clock says.
+        #[test]
+        fn a_step_at_its_time_bound_is_never_sent_again() {
+            let step = funding(&policy_wallet());
+            let mut fresh = Journal::default();
+            let steps = endpoint(|_| {});
+            let refused = run(&mut fresh, &steps, &step, BOUND).unwrap_err();
+            assert_eq!(refused.api_code.as_deref(), Some(OWNER_TRANSACTION_EXPIRED));
+            assert!(fresh.record.is_none());
+            assert!(steps.calls.lock().unwrap().is_empty());
+
+            // A step whose send was uncertain, then a pass at the bound whose lookup fails.
+            let mut journal = Journal::default();
+            run(&mut journal, &endpoint(|s| s.send = None), &step, NOW).unwrap();
+            assert_eq!(journal.held()["closed"], serde_json::Value::Null);
+            let unread = endpoint(|s| s.reads_fail = true);
+            journal.watched = Some(unread.clone());
+            assert!(run(&mut journal, &unread, &step, BOUND).is_err());
+            assert_eq!(journal.held()["closed"], true);
+            // The closing save came before the lookup: a pass that stops in the lookup leaves
+            // the step closed.
+            assert_eq!(journal.saved_after, [0]);
+            journal.watched = None;
+            // An earlier clock does not reopen it: the pass looks the step up and asks for
+            // its end, and sends nothing. No ledger closed after the bound yet.
+            let early = endpoint(|s| s.closed_at = BOUND);
+            assert!(matches!(
+                run(&mut journal, &early, &step, NOW + 1),
+                Ok(OwnerStepState::Pending)
+            ));
+            assert_eq!(sends(&early), 0);
+            assert_eq!(journal.held()["closed"], true);
+        }
+
+        /// A step whose bound passes during its send is closed by that pass.
+        #[test]
+        fn a_step_whose_bound_passes_during_its_pass_is_closed() {
+            let step = funding(&policy_wallet());
+            let mut journal = Journal::default();
+            // The pass begins one second before the bound: its send's clock is the second
+            // after `now`, which is the bound.
+            let steps = endpoint(|_| {});
+            let refused = run(&mut journal, &steps, &step, BOUND - 1).unwrap_err();
+            assert_eq!(refused.api_code.as_deref(), Some(OWNER_TRANSACTION_EXPIRED));
+            assert!(journal.record.is_none());
+            let mut journal = Journal::default();
+            run(&mut journal, &endpoint(|s| s.send = None), &step, BOUND - 2).unwrap();
+            assert_eq!(journal.held()["closed"], serde_json::Value::Null);
+            // The next pass's check finds the bound reached: the step closes and stays pending.
+            let steps = endpoint(|s| s.closed_at = BOUND);
+            assert!(matches!(
+                run(&mut journal, &steps, &step, BOUND - 1),
+                Ok(OwnerStepState::Pending)
+            ));
+            assert_eq!((sends(&steps), journal.held()["closed"] == true), (0, true));
+        }
+
+        /// A closed step without a receipt ends by the sequence proof: a ledger closed after
+        /// its bound, and the owner's account has a number below the step's. The lapse is
+        /// final: a later pass answers it and reads nothing.
+        #[test]
+        fn a_closed_step_lapses_by_the_sequence_proof() {
+            let step = funding(&policy_wallet());
+            let mut journal = Journal::default();
+            run(&mut journal, &endpoint(|s| s.send = None), &step, NOW).unwrap();
+            // Past the bound by the caller's clock, and no ledger closed after it yet.
+            let not_yet = endpoint(|s| s.closed_at = BOUND);
+            assert!(matches!(
+                run(&mut journal, &not_yet, &step, BOUND),
+                Ok(OwnerStepState::Pending)
+            ));
+            // A read that trails or fails ends nothing.
+            let trailing = endpoint(|s| s.entries_ledger = 119);
+            let undecided = run(&mut journal, &trailing, &step, BOUND).unwrap_err();
+            assert_eq!(undecided.code, Error::uncertain("").code);
+            assert_eq!(journal.sent(), "possiblySent");
+            // The proof.
+            let proving = endpoint(|_| {});
+            assert!(matches!(
+                run(&mut journal, &proving, &step, BOUND),
+                Ok(OwnerStepState::Lapsed)
+            ));
+            assert_eq!((sends(&proving), journal.sent().as_str()), (0, "lapsed"));
+            let unasked = endpoint(|s| s.reads_fail = true);
+            assert!(matches!(
+                run(&mut journal, &unasked, &step, BOUND + 9),
+                Ok(OwnerStepState::Lapsed)
+            ));
+            assert!(unasked.calls.lock().unwrap().is_empty());
+        }
+
+        /// A closed step whose number is used did not lapse. The record keeps the ledger of
+        /// that read; a later pass whose lookup, at that ledger or after it, holds no record of
+        /// the step ends it without a result. A receipt that answers later is its result.
+        #[test]
+        fn a_step_whose_number_is_used_ends_without_a_result_and_a_late_receipt_settles_it() {
+            let step = funding(&policy_wallet());
+            let mut journal = Journal::default();
+            run(&mut journal, &endpoint(|s| s.send = None), &step, NOW).unwrap();
+            // The owner's account has the step's number 42: the step, or another transaction,
+            // took it.
+            let used = endpoint(|s| s.owner_sequence = 42);
+            assert!(matches!(
+                run(&mut journal, &used, &step, BOUND),
+                Ok(OwnerStepState::Pending)
+            ));
+            assert_eq!(journal.held()["usedAt"], 120);
+            assert_eq!(journal.sent(), "possiblySent");
+            // The next pass's lookup is of ledger 120 and holds no record: the step ends.
+            let silent = endpoint(|s| s.owner_sequence = 42);
+            assert!(matches!(
+                run(&mut journal, &silent, &step, BOUND + 1),
+                Ok(OwnerStepState::Ended)
+            ));
+            assert_eq!((sends(&silent), journal.sent().as_str()), (0, "ended"));
+            // It stays ended while no receipt answers, and one lookup is all that a pass makes.
+            let still = endpoint(|_| {});
+            assert!(matches!(
+                run(&mut journal, &still, &step, BOUND + 2),
+                Ok(OwnerStepState::Ended)
+            ));
+            assert_eq!(*still.calls.lock().unwrap(), ["getTransaction"]);
+            // A receipt that answers late is the step's result.
+            let late = holding(&step);
+            assert!(matches!(
+                run(&mut journal, &late, &step, BOUND + 3),
+                Ok(OwnerStepState::Settled(_))
+            ));
+            assert_eq!(journal.sent(), "settled");
+        }
+
+        /// The record binds the signed bytes and the whole installation: a pass with other
+        /// bytes, with another installation of the same wallet, with an installation where the
+        /// record has none, or with a record that is not this rail's is refused, and nothing
+        /// is read or sent.
+        #[test]
+        fn the_record_binds_the_signed_bytes_and_the_whole_installation() {
+            let c = deployed_wallet();
+            let installation = installed(&c);
+            let step = renewal(&c);
+            let mut journal = Journal::default();
+            let steps = endpoint(|_| {});
+            provider(&steps)
+                .run_owner_step(&mut journal, &step, Some(&installation), NOW)
+                .unwrap();
+            let held = journal.record.clone();
+            // Another installation of the same wallet: other params.
+            let mut other = c.clone();
+            other.max_fee_stroops += 1;
+            assert_eq!(other.wallet, c.wallet);
+            let other = installed(&other);
+            let refuse = |journal: &mut Journal, step: &OwnerSigned, on: Option<&Installation>| {
+                let steps = endpoint(|_| {});
+                let refused = provider(&steps)
+                    .run_owner_step(journal, step, on, NOW + 1)
+                    .unwrap_err();
+                assert!(steps.calls.lock().unwrap().is_empty());
+                refused.message
+            };
+            assert_eq!(
+                refuse(&mut journal, &step, Some(&other)),
+                "The owner step record binds another installation"
+            );
+            assert_eq!(
+                refuse(&mut journal, &step, None),
+                "The owner step record binds another installation"
+            );
+            assert_eq!(
+                refuse(&mut journal, &funding(&c), Some(&installation)),
+                "The owner step record binds other signed bytes"
+            );
+            let mut foreign = Journal {
+                record: Some(b"{}".to_vec()),
+                ..Journal::default()
+            };
+            assert_eq!(
+                refuse(&mut foreign, &step, Some(&installation)),
+                "The owner step record is not this rail's"
+            );
+            // Each refusal left the record as it was.
+            assert_eq!(journal.record, held);
+        }
+
+        /// A refusal for this pass changes nothing in the journal: a step on a lapsed wallet
+        /// that never left leaves no record, and one that possibly left keeps its record.
+        #[test]
+        fn a_refusal_for_this_pass_changes_nothing_in_the_journal() {
+            let c = deployed_wallet();
+            let installation = installed(&c);
+            let step = funding(&c);
+            let lapsed = || endpoint(|s| s.lifetime = (0, 1_119));
+            let mut fresh = Journal::default();
+            let steps = lapsed();
+            let refused = provider(&steps)
+                .run_owner_step(&mut fresh, &step, Some(&installation), NOW)
+                .unwrap_err();
+            assert_eq!(refused.api_code.as_deref(), Some(LAPSED));
+            assert!(fresh.record.is_none());
+            assert_eq!(sends(&steps), 0);
+            // An uncertain send on the live wallet, then the wallet lapsed.
+            let mut journal = Journal::default();
+            provider(&endpoint(|s| s.send = None))
+                .run_owner_step(&mut journal, &step, Some(&installation), NOW)
+                .unwrap();
+            let held = journal.record.clone();
+            let steps = lapsed();
+            let refused = provider(&steps)
+                .run_owner_step(&mut journal, &step, Some(&installation), NOW + 1)
+                .unwrap_err();
+            assert_eq!(refused.api_code.as_deref(), Some(LAPSED));
+            assert_eq!((sends(&steps), &journal.record), (0, &held));
+        }
+
+        /// The notice of a wallet that expires soon: within seven days of ledgers of the read.
+        /// The pass that checks the wallet before a send carries it, `owner_warnings` gives it
+        /// from one read, and it refuses nothing. A keypair wallet and a step with no
+        /// installation have none.
+        #[test]
+        fn a_wallet_that_expires_soon_gets_a_warning_and_no_refusal() {
+            use rpc::owner_observation::LifetimeEntries;
+            let entries = |instance: u32, code: u32| LifetimeEntries {
+                ledger: 1_000,
+                closing: 1_000,
+                max_entry_ttl: 3_000_000,
+                instance_live_until: instance,
+                code_live_until: code,
+                instance_live: true,
+                code_live: true,
+            };
+            let soon = 1_000 + owner_pass::SOON_LEDGERS;
+            // Seven days or more of life on both entries: no notice.
+            assert!(owner_pass::expiry_warning(&entries(soon, soon + 5)).is_empty());
+            // One ledger less on either entry: the notice, with the earlier of the two.
+            for (instance, code) in [(soon - 1, soon + 5), (soon + 5, soon - 1)] {
+                let [warning] = &owner_pass::expiry_warning(&entries(instance, code))[..] else {
+                    panic!("one notice")
+                };
+                assert_eq!(warning.code, WALLET_EXPIRES_SOON);
+                assert_eq!(
+                    warning.details,
+                    Some(
+                        serde_json::json!({"ledger": 1_000, "liveUntilLedger": soon - 1,
+                        "ledgersLeft": owner_pass::SOON_LEDGERS - 1})
+                    )
+                );
+            }
+            // The endpoint's wallet lives until ledger 520, read at ledger 120.
+            let c = deployed_wallet();
+            let installation = installed(&c);
+            let steps = endpoint(|_| {});
+            let [warning] = &provider(&steps).owner_warnings(&installation).unwrap()[..] else {
+                panic!("one notice")
+            };
+            assert_eq!(warning.details.as_ref().unwrap()["ledgersLeft"], 400);
+            assert_eq!(entry_reads(&steps), 1);
+            // The pass sends the step and carries the notice.
+            let mut journal = Journal::default();
+            let steps = endpoint(|_| {});
+            let pass = provider(&steps)
+                .run_owner_step(&mut journal, &funding(&c), Some(&installation), NOW)
+                .unwrap();
+            assert!(matches!(pass.state, OwnerStepState::Pending));
+            assert_eq!((sends(&steps), pass.warnings.len()), (1, 1));
+            assert_eq!(pass.warnings[0].code, WALLET_EXPIRES_SOON);
+            // A keypair wallet has no lifetime, and nothing is read for it.
+            let keypair = crate::test_support::request_config(WalletRoute::Native, false);
+            let steps = endpoint(|_| {});
+            assert!(
+                provider(&steps)
+                    .owner_warnings(&installed(&keypair))
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(steps.calls.lock().unwrap().is_empty());
+            // A step with no installation has no notice.
+            let mut journal = Journal::default();
+            let pass = provider(&endpoint(|_| {}))
+                .run_owner_step(&mut journal, &funding(&c), None, NOW)
+                .unwrap();
+            assert!(pass.warnings.is_empty());
+        }
     }
 }
