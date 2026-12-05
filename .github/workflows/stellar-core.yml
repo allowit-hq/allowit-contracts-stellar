@@ -21,6 +21,7 @@ on:
       - "scripts/no-network.sh"
       - "scripts/build-contracts.sh"
       - "scripts/build-browser-owner-verifier.sh"
+      - "scripts/build-browser-owner-verifier-image.sh"
       - "npm/stellar/**"
       - ".github/workflows/stellar-core.yml"
   pull_request:
@@ -43,6 +44,7 @@ on:
       - "scripts/no-network.sh"
       - "scripts/build-contracts.sh"
       - "scripts/build-browser-owner-verifier.sh"
+      - "scripts/build-browser-owner-verifier-image.sh"
       - "npm/stellar/**"
       - ".github/workflows/stellar-core.yml"
   schedule:
@@ -96,18 +98,15 @@ jobs:
           node-version: 24
       - run: cargo test --locked --manifest-path crates/allowit-stellar/Cargo.toml --features e2e
   browser-verifier:
-    # Match the arm64 macOS toolchain that produced the committed verifier bytes.
-    runs-on: macos-15
+    # The pinned image of the script gives the committed verifier bytes on every host.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.98.0
-        with:
-          targets: wasm32-unknown-unknown
       - name: Rebuild and compare the committed browser verifier
-        run: sh scripts/build-browser-owner-verifier.sh
+        run: sh scripts/build-browser-owner-verifier-image.sh
   vectors:
     # The crates/allowit-stellar suite compares only the step shape of the recorded policy wallet
     # vectors. Regenerate them from the release Wasm, require the committed file to match,

@@ -222,10 +222,15 @@ The build also writes the SHA-256 of the Common Wasm and of the Simple Wasm to
 `crates/allowit-stellar/allowit_simple_policy_engine.wasm.sha256`. The browser owner verifier
 embeds these files and admits only that code for a Standard and a Simple wallet. After a change
 of either, commit the files. Then
-rebuild the verifier on arm64 macOS with `sh scripts/build-browser-owner-verifier.sh --update`.
-That command also writes the verifier hash to `verifierHash` in
-`npm/stellar/src/owner-verifier.ts` and `npm/stellar/dist/owner-verifier.js`. CI rejects a stale
-hash file, verifier or `verifierHash`.
+rebuild the verifier with `sh scripts/build-browser-owner-verifier-image.sh --update`. The
+command needs Docker and builds in an image that it pins by its digest, so every host gives the
+same bytes; a build outside that image gives other bytes. On a host of another architecture the
+image runs under emulation and takes longer. The sources must have LF line endings, which
+`.gitattributes` keeps for a new checkout; the command refuses a checkout with CRLF sources. On
+Linux the files that `--update` writes belong to root. It also writes the verifier hash to
+`verifierHash` in `npm/stellar/src/owner-verifier.ts` and `npm/stellar/dist/owner-verifier.js`.
+Without `--update` it compares the build with the committed verifier, as CI does: CI rejects a
+stale hash file, verifier or `verifierHash`.
 
 Write a public manifest of source hashes and artifact hashes with `python3 scripts/artifacts.py --output PATH`.
 
