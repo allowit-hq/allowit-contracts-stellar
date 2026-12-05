@@ -12,7 +12,18 @@ use allowit_core::errors;
 use std::collections::BTreeSet;
 
 /// The codes that files other than the diagnostics name, with the file's text.
-const NAMED: [(&str, &str, &[&str]); 2] = [
+const NAMED: [(&str, &str, &[&str]); 4] = [
+    (
+        "src/rpc.rs",
+        include_str!("../src/rpc.rs"),
+        // The code of a missing account, by its role.
+        &[
+            "account_not_found",
+            "owner_account_unfunded",
+            "service_not_configured",
+            "wallet_closed",
+        ],
+    ),
     (
         "src/provider/runtime/client.rs",
         include_str!("../src/provider/runtime/client.rs"),
@@ -29,6 +40,11 @@ const NAMED: [(&str, &str, &[&str]); 2] = [
         "src/provider/runtime/owner_client/workflow.rs",
         include_str!("../src/provider/runtime/owner_client/workflow.rs"),
         &["owner_transaction_expired", "owner_transaction_pending"],
+    ),
+    (
+        "src/provider/runtime/owner_client/workflow/step.rs",
+        include_str!("../src/provider/runtime/owner_client/workflow/step.rs"),
+        &["owner_transaction_failed", "nothing_to_return"],
     ),
 ];
 
@@ -155,6 +171,7 @@ fn every_typed_code_of_the_rail_has_a_catalogue_entry() {
         code::CODE_HASH_MISMATCH,
         code::TOOLCHAIN_MISSING,
         code::BUILD_FAILED,
+        code::SOURCE_REJECTED,
         allowit_core::vendor::runtime::CONTRACT_EXPIRED,
     ] {
         assert!(errors::entry(defined).is_some(), "{defined}");

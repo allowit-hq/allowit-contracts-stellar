@@ -242,7 +242,7 @@ pub fn verify(rpc: &dyn rpc::Rpc, policy_id: &str, c: &WalletConfig) -> Result<V
     if c.route == WalletRoute::Native {
         // A keypair account holds no policy: the ledger shows the signers, and the server
         // records the usage.
-        let account = checked(rpc::get_account(rpc, &c.wallet))?;
+        let account = checked(rpc::get_wallet_account(rpc, &c.wallet))?;
         let roles = account.validate_roles(&c.owner, &c.agent, &c.server);
         let comparisons = vec![
             Comparison::new("wallet", json!(c.wallet), json!(account.address)),
@@ -255,6 +255,11 @@ pub fn verify(rpc: &dyn rpc::Rpc, policy_id: &str, c: &WalletConfig) -> Result<V
                 }),
             ),
         ];
+        // The owner pauses a keypair wallet by removing its agent signer: the account then
+        // holds the owner and the server only.
+        let paused = account
+            .wallet_status(&c.owner, &c.agent, &c.server)
+            .is_ok_and(|status| status == native::owner::WalletStatus::Paused);
         return Ok(Verification::new(
             policy_id.into(),
             c.network.clone(),
@@ -263,7 +268,7 @@ pub fn verify(rpc: &dyn rpc::Rpc, policy_id: &str, c: &WalletConfig) -> Result<V
                 wallet: c.wallet.clone(),
                 wallet_kind: kind,
                 revision: 0,
-                paused: false,
+                paused,
                 counters_from: "server".into(),
                 counters: None,
                 params: BTreeMap::new(),

@@ -12,12 +12,33 @@
 | `explorer-link` | `allowit-stellar-explorer-link` | `{network, kind, id, text?}` | none |
 | `amount` | `allowit-stellar-amount` | `{network, asset, units}` | none |
 | `wallet-sign-in` | `allowit-stellar-wallet-sign-in` | `{network, message}` | `allowit-signed-in {address, signature}`, `allowit-error` |
-| `owner-sign` | `allowit-stellar-owner-sign` | `{network, step, summary, owner?, expected?}` | `allowit-signed {signedPayload, hash}`, `allowit-cancel`, `allowit-error` |
+| `owner-sign` | `allowit-stellar-owner-sign` | `{network, step, summary, intent, owner?, expected?}` | `allowit-signed {signedPayload, hash}`, `allowit-cancel`, `allowit-error` |
 | `owner-answer` | `allowit-stellar-owner-answer` | `{network, owner, message}` | `allowit-signed {signature, answer, snapshot}`, `allowit-cancel`, `allowit-error` |
 | `receipt` | `allowit-stellar-receipt` | `{network, receipt}` | none |
 | `binding-review` | `allowit-stellar-binding-review` | `{network, installation}` | `allowit-verified {ok, detail}` |
 
-`owner-sign` signs only a transaction whose hash equals the reviewed `step.hash`, and only before `step.expiresAt`. With `expected`, it also runs the owner verifier Wasm on the step. `wallet-sign-in` signs only a CAIP-122 message whose first line names the current site and whose second line is the wallet account. `owner-answer` signs only an owner review answer message of the element's network, with the account `owner`, and shows the fields of that message: the decision question with its score, or the lookup that failed; `signature` is the SEP-53 message signature as base64. The API of the Varial wallet extension (formerly Freighter; its package is still `@stellar/freighter-api`) loads on the first signing click.
+`owner-sign` signs only a transaction whose hash equals the reviewed `step.hash`, only before `step.expiresAt`, and only when the step is what the owner asked for: `intent` is Core's `OwnerIntent`, which the host fills from its page (the owner's own input and the policy record that the page shows) and never from the step. A transaction step without an intent is not signed. See [The check against the owner's intent](#the-check-against-the-owners-intent). `expected` binds an `approve_policy` message step to the policy that the page reviewed. `wallet-sign-in` signs only a CAIP-122 message whose first line names the current site and whose second line is the wallet account. `owner-answer` signs only an owner review answer message of the element's network, with the account `owner`, and shows the fields of that message: the decision question with its score, or the lookup that failed; `signature` is the SEP-53 message signature as base64. The API of the Varial wallet extension (formerly Freighter; its package is still `@stellar/freighter-api`) loads on the first signing click.
+
+`wallet-sign-in` signs only the server's whole sign-in message. Before the wallet opens, the package's full
+challenge check (`stellarSignInChallengeTimes`) holds the text: the current site's host, the wallet account, the
+sign-in statement, the site's origin, version 1, a nonce and the two times, with no other text. The element gets the
+message alone, so the nonce (64 lowercase hexadecimal digits) and the expiry are those of the message's own last
+lines. The message must be inside its time: issued no later than five minutes after the browser's clock, not expired,
+and valid for five minutes at most. A message with any other text has the code
+`sign_in_expired` and the wallet gets no request. The same check runs again when the wallet has connected, and holds
+the text to the account that the wallet connected.
+
+The detail of `allowit-error` is `{code, message}`. `code` is a code of Allowit's error catalogue (`errorEntry` of
+`@allowit/core`), and the message says what happened and what the owner does next. An element names a code only for a
+refusal that this package made itself (`StepRefusal` in `refusal.ts`): `sign_in_expired`, `owner_transaction_expired`,
+`review_differs`, `owner_step_differs`, `network_unavailable`, `wallet_signed_other_transaction` and
+`wallet_wrong_account`. Any other failure, such as an error of the wallet extension or a verifier that could not be
+loaded, has the code of its step: `wallet_signing_failed`, and in `wallet-sign-in` `wallet_unavailable`
+for a failure before the wallet connects. `wallet_wrong_account` is named only when the wallet itself names another
+account than the owner: its active account, the account that it connected, or a valid account address that its answer
+names as the signer. A signed envelope carries key hints and no keys, so an envelope without the owner's signature shows that
+this signature is absent and never who else signed. A message names only what its own step did not sign or send: an
+earlier step of the same run can have signed.
 
 The plugin also supplies `walletKinds(network)`, `walletKind(document)`, `nativeAsset(network)` and
 `assetDisplay(network, asset)`. `walletKind` reads the route and tier of a policy, draft, profile or installation and
@@ -44,9 +65,59 @@ signed step whose result is unknown and their typed errors. `ownerChain` supplie
   the wallet's own configuration, `step` makes the `approve_policy` step, `walletOwner` reads the account's one signer
   of the owner's weight, and `signedBy` checks an Ed25519 signature over the step's digest.
 
-The `owner-sign` element checks an `update_params` step of a Standard wallet against `data.expected` like an install
-step: the selection holds the complete new params and `update: {deploymentVersion, x402Enabled}`. The verifier
-reconstructs the exact policy packet, so a step with another value, revision, wallet or code is not signed.
+## The check against the owner's intent
+
+Before the wallet opens, `owner-sign` compares every transaction step with `data.intent` (`ownerStepCheck` in
+`src/elements/signing.ts`). A step that differs is not signed: the element shows a text that says what the step does
+and what the owner asked for, and emits `allowit-error` with the code `owner_step_differs`. When the network cannot be
+read, the code is `network_unavailable`, and the owner tries again. No step is signed without the check. The plugin
+states this to hosts as `ownerSignComparesIntent`: a host offers the owner steps of a rail only when its registry entry
+states it.
+
+- The setup of a wallet account (`set_up_wallet`) is compared with the setup builder of this package: the owner, the
+  agent's key, the asset and the amount. A request that names no agent key is refused, and the bytes are valid until
+  the time that the step states, five minutes at most. A payload under this action that is no setup renders "This
+  owner step is invalid." and no sign button.
+- Every other step goes to the owner verifier (`src/owner-verifier.ts`), the rail's native validator built for the
+  browser (`dist/owner-verifier.wasm`, pinned by its hash). It covers `create_wallet`, `extend`, `fund`,
+  `update_params`, `pause`, `resume` and `return` of a Simple, Standard or Custom wallet, and `fund`, `pause`,
+  `resume`, `return` and `close` of a Native wallet account, on every network of the rail.
+- The page reads what the verifier needs from the public ledger history, never from the service: the owner's account
+  (its next sequence number) and, for a wallet account, that account and its first transaction, the setup that the
+  owner signed. The agent's key and the server's key of a wallet account are those of that setup, so a resume
+  restores no other key.
+- A contract wallet is the wallet that the owner's account creates for the policy's installation (`intent.installation`):
+  the verifier derives its address from the two and refuses a step on any other contract, also when the service names
+  that contract in its reply. Only the owner's account can create a contract at the derived address.
+- The verifier builds the owner's action from the intent and those reads and requires the exact transaction: the
+  contract, the function and each argument of a contract call, or each operation of a wallet account's step, with
+  the owner's next sequence number, a fee within the rail's ceiling of the action and a time bound of at most five
+  minutes. Wallet code is the rail's own build for Simple and Standard, and the owner's build (`codeHash`) for Custom.
+- The step states only what the service chooses within those bounds: the creation salt, the server's own key, the
+  gas cap (within the rail's bounds of an installed gas cap, at the creation and at a change of values), a deployment
+  version, a lifetime target and the amount of a return. A return goes to the owner's account only, in the wallet's
+  asset or in the XLM that a contract wallet holds for its gas.
+
+What the check does not establish:
+
+- The intent is the host's statement. The check compares the step with it and cannot tell where the host took a
+  value from. A host that takes the policy, the agent's key, the installation or the code hash of a Custom build from
+  a service's reply gives that service the same word in the comparison.
+- The server's key of a contract wallet is the service's own value at the creation and at a change of values, and
+  the amount of a return is the step's: the check does not read the wallet's balance or whether it is paused.
+- The check reads no contract state. A funding step is the exact transfer to the derived address; it does not show
+  that the wallet exists there. Only the owner's account can create a contract at that address.
+- The fee is bounded by the ceiling of the action: 200 XLM for a creation, 1 XLM for every other step of a contract
+  wallet, 0.1 XLM for a step of a wallet account. The entries that a contract call reads, writes or restores are
+  the step's, within the validator's bounds of their kinds and count.
+- A creation needs the rail's deployer of the network.
+
+`tests/fixtures/owner-steps.json` holds every honest step and steps with a changed destination, amount or action;
+`crates/allowit-stellar/src/browser_owner.rs` writes it (`ALLOWIT_UPDATE_VECTORS=1`). The package ships it for a
+host's own browser tests of the real element: each case holds the step, the owner's intent, what the public ledger
+history answers for the element's reads (`reads`, by URL) and, for an honest step, its bytes with the owner's
+signature (`signed`); `wallet` describes the messages of the wallet extension, so a host's test stands for the wallet
+with this data and names no rail.
 
 ### Native wallet
 
@@ -66,6 +137,13 @@ A Native policy needs the wallet account of its agent: a new classic account, on
    an issuer with clawback can take the asset back. On the ledger the agent and the server together reach the payment
    threshold, so the 0.5 XLM above the reserve pays the network fees of the wallet's operations; only the owner can
    close the account, which returns its XLM. The element says exactly that.
+   Before it builds the setup, the step reads the owner's account and refuses a setup that the account cannot pay
+   for, before any signature. An owner address without an account is `owner_account_unfunded`; the message names the
+   address to fund. An account that cannot send the starting balance and the fee of the setup above its own reserve, or
+   the funding in an issued asset, is `owner_balance_low`; the message gives both amounts and says to add the asset or
+   to lower the funding. So is an owner account that the issuer has not authorized to send the asset. An account
+   record without a field that the check needs, or with a balance list of another form than Horizon's, is a failed
+   read, not a refusal.
 2. Has the host's `sign` sign it as the step `set_up_wallet`. The account's own key is random, lives in `complete` only
    and signs the creation once beside the owner. The `owner-sign` element reads the step from its bytes: it shows the
    wallet account, the agent, the asset with its issuer and the funding, and it refuses any transaction that is not

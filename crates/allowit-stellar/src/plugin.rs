@@ -577,6 +577,12 @@ fn fixtures() -> Fixtures {
             "../tests/fixtures/provider/stellar-owner-generation.json"
         ))
         .expect("owner generation fixture"),
+        // The ledger of the keypair wallet of `public_profile`, with the test support only.
+        #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
+        chain: Some(std::sync::Arc::new(
+            crate::test_support::replay::WalletReplay::of_public_profile(),
+        )),
+        #[cfg(not(all(not(target_arch = "wasm32"), any(test, feature = "test-support"))))]
         chain: None,
         live: Some(LiveConfig {
             env: &["ALLOWIT_LIVE_TESTNET"],
@@ -816,6 +822,71 @@ mod tests {
         }
         assert!(crate::signing::canonical_account_key(&f.invalid_address).is_err());
         assert_ne!(f.account, f.recipient);
+    }
+
+    /// TASK-1157: the fixtures give shared tests a ledger for owner steps. It holds the keypair
+    /// wallet of the public profile fixture, serves the rail's runtime, signs an owner step as
+    /// the wallet's owner and shows the result of a step that a test sends.
+    #[test]
+    fn the_offline_chain_prepares_signs_and_applies_an_owner_step() {
+        use crate::host::runtime::{OwnerAction, Status};
+        let f = (PLUGIN.test_support().fixtures)();
+        let chain = f.chain.expect("the test support gives a chain replay");
+        let profile: Value = serde_json::from_slice(&f.public_profile).unwrap();
+        let network = PLUGIN.test_support().network;
+        let configuration =
+            server_owner::configuration(network, profile["config"].to_string().as_bytes()).unwrap();
+        let runtime = PLUGIN.runtime(network, chain.clone()).unwrap();
+        let config: crate::WalletConfig =
+            serde_json::from_value(profile["config"].clone()).unwrap();
+        let installation = server::owner_installation(&config, "policy").unwrap();
+        // The server's own count of the wallet's operations, which a keypair wallet's read takes.
+        let usage = crate::host::runtime::Accounting {
+            deployment_version: 1,
+            ..Default::default()
+        };
+        let paused = |runtime: &dyn crate::host::vendors::RuntimeProvider| {
+            runtime
+                .discover_snapshot(&configuration, Some(&usage))
+                .unwrap()
+                .paused
+        };
+        assert!(!paused(runtime.as_ref()));
+        let packet = runtime
+            .prepare_owner(
+                &installation,
+                OwnerAction::SetPause { paused: true },
+                100_000,
+                86_401,
+            )
+            .unwrap();
+        let payload = String::from_utf8(packet.info().unwrap().signing_payload).unwrap();
+        let signed = chain
+            .call(
+                crate::host::plugin::REPLAY_SIGN_OWNER_STEP,
+                serde_json::json!({ "payload": payload }),
+            )
+            .unwrap();
+        let signed = runtime
+            .read_owner_signed(&packet, signed["payload"].as_str().unwrap().as_bytes())
+            .unwrap();
+        assert_eq!(
+            runtime
+                .broadcast_owner(&signed, Some(&installation), 86_402)
+                .unwrap(),
+            Status::Submitted
+        );
+        assert!(runtime.observe_owner(&signed).unwrap().is_some());
+        assert!(paused(runtime.as_ref()));
+        // A payload that is no transaction of the wallet's owner is not signed.
+        assert!(
+            chain
+                .call(
+                    crate::host::plugin::REPLAY_SIGN_OWNER_STEP,
+                    serde_json::json!({"payload": "AAAA"})
+                )
+                .is_err()
+        );
     }
 
     #[test]

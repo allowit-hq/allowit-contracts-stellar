@@ -1,12 +1,21 @@
+import type { OwnerStep } from '@allowit/core';
 import { type Data } from './base.js';
-/** The owner step that the server prepared. `payload` is a base64 transaction envelope; `hash` is its transaction hash. */
-export interface OwnerStep {
-    action: string;
-    payload: string;
-    hash: string;
-    expiresAt: number;
-    explorer?: string | null;
-}
+import { StepRefusal } from '../refusal.js';
+export { StepRefusal };
+type Failure = {
+    code: string;
+    message: string;
+};
+/** The catalogue code of a failure that the element did not refuse itself: before the wallet connects, and after. */
+type Fallback = 'wallet_unavailable' | 'wallet_signing_failed';
+/**
+ * The failure that an element reports. Its code is the code of a refusal that this package made itself, or else
+ * `fallback`, the catalogue code of the step. An error from elsewhere, such as a wallet library's, never names the
+ * code, also when its own `code` has the spelling of a catalogue code.
+ */
+export declare const failure: (error: unknown, fallback: Fallback) => Failure;
+/** The owner step that the server prepared: Core's type. `payload` is a base64 transaction envelope; `hash` is its transaction hash. */
+export type { OwnerStep };
 export declare function ownerStep(value: unknown): OwnerStep | null;
 /** The transaction hash of `payload` on `network`. The owner signs nothing whose hash differs from the reviewed step. */
 export declare function payloadHash(payload: string, network: string): Promise<string>;
@@ -15,8 +24,24 @@ export declare function payloadHash(payload: string, network: string): Promise<s
  * signature by `owner` over that hash.
  */
 export declare function signedPayloadValid(signed: string, network: string, hash: string, owner: string): Promise<boolean>;
-/** CAIP-122 sign-in text: the first line names this site, the second line is the signing account. */
-export declare function signInMessageFor(message: string, address: string, host: string): boolean;
+/**
+ * Why the wallet's signed envelope is not the reviewed step signed by `owner`, or null when it is. Each answer names
+ * only what the envelope shows: `unreadable` for bytes that are no transaction of `network`, `other_transaction` for
+ * another transaction than the reviewed one, and `no_owner_signature` when no signature is the owner's signature of
+ * the reviewed hash. The envelope never shows who else signed: a signature carries a four-byte hint and no key, so a
+ * signature without the owner's hint proves only that the owner's signature is absent.
+ */
+export type SignedPayloadProblem = 'unreadable' | 'other_transaction' | 'no_owner_signature';
+export declare function signedPayloadProblem(signed: string, network: string, hash: string, owner: string): Promise<SignedPayloadProblem | null>;
+/**
+ * The check that every transaction step passes before the wallet opens: the step is the owner's request. The host
+ * says what the owner asked for in `data.intent` (Core's `OwnerIntent`), from the owner's own input on its page; a step
+ * without one is not signed. A wallet account's setup is compared here, with the setup builder of this package. Every
+ * other step goes to the verifier with the page's own reads of the public ledger history. Resolves with the owner's
+ * account, which signs. Rejects with a text that says what the step does and the code `owner_step_differs`, or
+ * `network_unavailable` when the network could not be read.
+ */
+export declare function ownerStepCheck(network: string, step: OwnerStep, data: Data, send?: typeof fetch): Promise<string>;
 export declare function walletSignInElement(): {
     new (): {
         render(): void;

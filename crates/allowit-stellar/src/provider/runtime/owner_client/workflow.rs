@@ -1,8 +1,10 @@
 //! Retained owner workflows. A session identifies the owner; only checked native intent can request a signature.
+mod step;
 use super::*;
 use allowit_core::client::store::Store;
 use native::owner_intent::{self, ExpectedOwnerIntent, OwnerAction, OwnerLimits, OwnerTransaction};
 use native::{OperationStatus, WalletConfig, WalletRoute, rpc};
+pub(crate) use step::{StepAction, StepCapabilities, wallet_step};
 
 /// The server's code for a Native draft whose wallet account the owner's setup creates first.
 const WALLET_SETUP_REQUIRED: &str = "wallet_setup_required";
@@ -100,6 +102,11 @@ enum Work {
     UpdateParams {
         update: crate::host::runtime::ParamsUpdate,
     },
+    /// One owner action on the installed wallet that this client builds, signs and sends
+    /// itself ([`step::wallet_step`]). No server prepares or sends its transactions.
+    WalletStep {
+        action: StepAction,
+    },
 }
 /// The selection after a confirmed params update: the same policy and wallet with the new
 /// params in the installation and in the portable binding.
@@ -175,6 +182,10 @@ struct RetainedStep {
     signature: Option<Vec<u8>>,
     submitted: bool,
     receipt: Option<rpc::VerifiedReceipt>,
+    /// The RPC's latest ledger when this client prepared the step, for a step that it sends
+    /// itself: the history from that ledger on can prove that the step never applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepared_ledger: Option<u64>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -192,7 +203,16 @@ struct Record {
 }
 
 fn checked<T>(value: native::Result<T>) -> Result<T> {
-    value.map_err(|_| Error::config("Native owner intent or chain observation failed validation"))
+    value.map_err(|error| {
+        // A missing account keeps the message and the code of its role: the owner funds an
+        // address, sets up a new wallet, or the operator configures the sending account. Any
+        // other failure stays one validation failure.
+        if rpc::missing_account_code(&error).is_some() {
+            crate::provider::failure(error)
+        } else {
+            Error::config("Native owner intent or chain observation failed validation")
+        }
+    })
 }
 /// The identity of a workflow: its selection, its work and its fee ceiling.
 fn workflow_identity(selection: &OwnerPolicy, work: &Work, max_fee: u32) -> Result<String> {
@@ -697,7 +717,7 @@ impl OwnerClient {
         }
         network(rpc, &selection.config.network)?;
         // The owner is the account's administrator: only then does its signature approve.
-        let account = checked(rpc::get_account(rpc, &selection.config.wallet))?;
+        let account = checked(rpc::get_wallet_account(rpc, &selection.config.wallet))?;
         checked(account.wallet_status(
             &selection.config.owner,
             &selection.config.agent,
@@ -790,11 +810,7 @@ impl OwnerClient {
         let response = match submit() {
             // The server holds no such approval any more, or the approval expired, and none
             // settled: prepare the same update again and submit the retained signature for it.
-            Err(error)
-                if resumed
-                    && (error.status == Some(404)
-                        || error.api_code.as_deref() == Some("owner_transaction_expired")) =>
-            {
+            Err(error) if resumed && approval_gone(&error) => {
                 prepare()?;
                 submit()
             }
@@ -915,6 +931,8 @@ impl OwnerClient {
                 struct Prepared {
                     policy_id: String,
                     step: Option<Step>,
+                    #[serde(default)]
+                    warnings: Value,
                 }
                 let (path, body) = match &record.work {
                     Work::Deploy {
@@ -943,6 +961,12 @@ impl OwnerClient {
                             "params":update.changes,
                             "expectedRevision":update.expected_revision}),
                     ),
+                    // The server prepares no step of this work: its own workflow builds them.
+                    Work::WalletStep { .. } => {
+                        return Err(Error::config(
+                            "Owner request ID already binds another workflow",
+                        ));
+                    }
                 };
                 allowit_core::client::progress::report(
                     "Preparing the owner transaction with the Allowit server",
@@ -950,14 +974,11 @@ impl OwnerClient {
                 let response: Prepared = self
                     .session
                     .owner_request(Method::Post, path, Some(&body), clock()?, true)
-                    .map_err(|_| {
-                        Error::uncertain(
-                            "Owner preparation is unavailable; retain this workflow ID",
-                        )
-                    })?;
+                    .map_err(prepare_refusal)?;
                 if response.policy_id != selection.policy.id {
                     return Err(Error::config("Owner preparation selected another policy"));
                 }
+                report_warnings(&response.warnings);
                 let Some(step) = response.step else {
                     if !matches!(record.work, Work::Deploy { .. }) {
                         return Err(Error::uncertain(
@@ -978,7 +999,7 @@ impl OwnerClient {
                         "Deployment preparation repeated an already retained action",
                     ));
                 }
-                let source = checked(rpc::get_account(rpc, self.session.owner()))?;
+                let source = checked(rpc::get_owner_account(rpc, self.session.owner()))?;
                 if selection.config.route == WalletRoute::Native {
                     // The owner's account is not the wallet: its own key must pay alone, as
                     // the wallet setup requires. A policy wallet owner is its master key only.
@@ -1003,7 +1024,10 @@ impl OwnerClient {
                     None
                 };
                 let wallet = if selection.config.route == WalletRoute::Native {
-                    Some(checked(rpc::get_account(rpc, &selection.config.wallet))?)
+                    Some(checked(rpc::get_wallet_account(
+                        rpc,
+                        &selection.config.wallet,
+                    ))?)
                 } else {
                     None
                 };
@@ -1017,6 +1041,7 @@ impl OwnerClient {
                     signature: None,
                     submitted: false,
                     receipt: None,
+                    prepared_ledger: None,
                 };
                 checked(owner_intent::validate_owner_transaction(
                     &packet(&retained.packet)?,
@@ -1029,7 +1054,7 @@ impl OwnerClient {
             let index = record.steps.len() - 1;
             if record.steps[index].signed_xdr.is_none() {
                 let step = &record.steps[index];
-                let current = checked(rpc::get_account(rpc, self.session.owner()))?;
+                let current = checked(rpc::get_owner_account(rpc, self.session.owner()))?;
                 if current != step.source {
                     return Err(Error::config(
                         "Owner account changed before signing; retain the original intent",
@@ -1096,7 +1121,7 @@ impl OwnerClient {
                     ));
                 }
             } else if record.steps[index].submitted {
-                let current = checked(rpc::get_account(rpc, self.session.owner()))?;
+                let current = checked(rpc::get_owner_account(rpc, self.session.owner()))?;
                 if clock()? >= record.steps[index].packet.expires_at
                     || current.sequence != record.steps[index].source.sequence
                 {
@@ -1130,7 +1155,12 @@ impl OwnerClient {
                     clock()?,
                     true,
                 )
-                .map_err(submit_refusal)?;
+                .map_err(|refused| {
+                    // A refusal can carry the notices too, as the answer of a pending step.
+                    report_warnings(refusal_warnings(&refused));
+                    submit_refusal(refused)
+                })?;
+            report_warnings(&response["warnings"]);
             if response["transactionHash"] != native::hex(&hash)
                 || response["status"] != "confirmed"
             {
@@ -1200,6 +1230,7 @@ impl OwnerClient {
                 Work::Deploy { .. } => "installed",
                 Work::Fund { .. } => "funded",
                 Work::UpdateParams { .. } => "updated",
+                Work::WalletStep { ref action } => action.state(),
             }
             .into(),
             selection,
@@ -1551,7 +1582,7 @@ impl OwnerClient {
         if c.route == WalletRoute::Native {
             // The owner acts on its wallet also while it is paused: the account holds the exact
             // roles, with or without the agent signer. An agent's own admission stays strict.
-            let account = checked(rpc::get_account(rpc, &c.wallet))?;
+            let account = checked(rpc::get_wallet_account(rpc, &c.wallet))?;
             if account.address != c.wallet {
                 return Err(Error::config(
                     "Native account differs from the selected wallet",
@@ -1691,7 +1722,7 @@ impl OwnerClient {
             ));
         }
         if selection.config.route == WalletRoute::Native && record.signature.is_none() {
-            let account = checked(rpc::get_account(rpc, &selection.config.wallet))?;
+            let account = checked(rpc::get_wallet_account(rpc, &selection.config.wallet))?;
             // The owner approves a source as the account's administrator, also while paused.
             checked(account.wallet_status(
                 &selection.config.owner,
@@ -1727,7 +1758,7 @@ impl OwnerClient {
                 &signature.signature,
             ))?;
         }
-        let response:Value=self.session.owner_request(Method::Post,"/api/micro/allocation/confirm",Some(&json!({"id":selection.policy.id,"revision":selection.policy.revision,"requestId":id,"sourceApproval":record.signature.iter().collect::<Vec<_>>()})),clock()?,true).map_err(|_|Error::uncertain("Owner activation is uncertain; retain this activation ID and source consent"))?;
+        let response:Value=self.session.owner_request(Method::Post,"/api/micro/allocation/confirm",Some(&json!({"id":selection.policy.id,"revision":selection.policy.revision,"requestId":id,"sourceApproval":record.signature.iter().collect::<Vec<_>>()})),clock()?,true).map_err(activation_refusal)?;
         if response["active"] != true {
             return Err(Error::uncertain(
                 "Activation has not returned a verified active result",
@@ -1813,7 +1844,7 @@ impl OwnerClient {
                 &native::signing::signed_message_digest(&message),
                 &signature.signature,
             ))?;
-            let current = checked(rpc::get_account(rpc, &selection.config.wallet))?;
+            let current = checked(rpc::get_wallet_account(rpc, &selection.config.wallet))?;
             checked(current.validate_authority_signatures(
                 &native::signing::signed_message_digest(&message),
                 std::slice::from_ref(signature),
@@ -2010,7 +2041,7 @@ fn prepare_setup(
     wallet: &str,
     now: u64,
 ) -> Result<NativeSetupRecord> {
-    let source = checked(rpc::get_account(runtime.rpc(), &request.owner))?;
+    let source = checked(rpc::get_owner_account(runtime.rpc(), &request.owner))?;
     let setup = checked(native::owner::prepare_native_setup(
         &source,
         &native::owner::SetupTerms {
@@ -2134,7 +2165,7 @@ pub fn configure_native(
             }
         };
         let expected = expected_setup(request, &record)?;
-        let current = checked(rpc::get_account(runtime.rpc(), &request.owner))?;
+        let current = checked(rpc::get_owner_account(runtime.rpc(), &request.owner))?;
         if current != record.source || clock()? < record.created_at {
             return Err(Error::config(
                 "Native source or clock changed before setup signing",
@@ -2194,7 +2225,7 @@ pub fn configure_native(
             ));
         }
         if record.submitted
-            && checked(rpc::get_account(runtime.rpc(), &request.owner))?.sequence
+            && checked(rpc::get_owner_account(runtime.rpc(), &request.owner))?.sequence
                 != record.source.sequence
         {
             return Err(Error::uncertain(
@@ -2231,7 +2262,7 @@ pub fn configure_native(
             "The original Native setup failed or its receipt envelope differs",
         ));
     }
-    let account = checked(rpc::get_account(runtime.rpc(), &wallet))?;
+    let account = checked(rpc::get_wallet_account(runtime.rpc(), &wallet))?;
     // The owner can pause the wallet after setup: a paused wallet is still this wallet.
     checked(account.wallet_status(&request.owner, &request.agent, &request.server))?;
     configured(
@@ -2393,27 +2424,95 @@ fn verify_original_signature(
     checked(native::signing::verify_digest(owner, hash, signature))
 }
 
-/// The error of a refused or unanswered owner submission. A typed server refusal keeps its code
-/// and text. Only an answer that leaves the outcome unknown is uncertain: no answer, an untyped
-/// server error, or a transaction that the server reports as still pending.
-fn submit_refusal(error: Error) -> Error {
-    const RESUME: &str = "resume this exact workflow ID";
+/// The notices about the wallet in a server reply (`warnings`), each as one line for the owner:
+/// the rail's own sentence of a risk, such as a wallet that expires soon. A notice refuses
+/// nothing, so a reply without readable notices gives none and no step waits on one.
+fn warning_lines(warnings: &Value) -> Vec<String> {
+    warnings
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|warning| warning["message"].as_str())
+        .filter(|message| !message.is_empty())
+        .map(|message| format!("Warning: {message}"))
+        .collect()
+}
+/// The notices that a refusal of the server carries in its details, or none.
+fn refusal_warnings(refused: &Error) -> &Value {
+    refused
+        .details
+        .as_ref()
+        .map_or(&Value::Null, |details| &details["warnings"])
+}
+/// Report the notices of a server reply to the owner ([`warning_lines`]).
+fn report_warnings(warnings: &Value) {
+    for line in warning_lines(warnings) {
+        allowit_core::client::progress::report(&line);
+    }
+}
+/// Whether the server states that it holds no approval to settle: it has none under this ID
+/// (404), or the approval expired. A server error leaves the outcome unknown whatever code it
+/// names, so it is no such statement.
+fn approval_gone(error: &Error) -> bool {
+    error.code != Error::uncertain("").code
+        && (error.status == Some(404)
+            || error.api_code.as_deref() == Some("owner_transaction_expired"))
+}
+/// The error of a refused or unanswered owner request that changes state. A typed server answer
+/// keeps its code, status, text and details. An answer that leaves the outcome unknown is
+/// uncertain and names what to keep (`keep`): no answer and an untyped answer have only
+/// `unanswered`; a typed server error, a transaction that the server reports as still pending
+/// and one that it ended without a result (it can no longer apply, and the server did not read
+/// whether it applied) have the server's text.
+fn state_refusal(error: Error, unanswered: &str, keep: &str) -> Error {
+    let unknown = error.code == Error::uncertain("").code;
+    let kept = |error: Error| {
+        let mut kept = Error::uncertain(format!("{} ({keep})", error.message));
+        kept.status = error.status;
+        kept.api_code = error.api_code;
+        kept.details = error.details;
+        kept
+    };
     match error.api_code.as_deref() {
-        None => Error::uncertain(format!("Owner submission is uncertain; {RESUME}")),
-        Some("owner_transaction_pending") => {
-            let mut pending = Error::uncertain(format!("{} ({RESUME})", error.message));
-            pending.status = error.status;
-            pending.api_code = error.api_code;
-            pending
-        }
-        // The server states that it sent nothing, so a retry of the same workflow is safe.
-        Some(allowit_core::vendor::owner_session::NETWORK_UNAVAILABLE) => {
+        None => Error::uncertain(format!("{unanswered}; {keep}")),
+        Some("owner_transaction_pending" | "owner_transaction_ended") => kept(error),
+        Some(_) if unknown => kept(error),
+        // The server states that it sent nothing (`details.retry`), so a retry of the same
+        // workflow is safe. The code without that statement is a refusal like any other.
+        Some(allowit_core::vendor::owner_session::NETWORK_UNAVAILABLE)
+            if error.detail("retry") == Some("same_request_id") =>
+        {
             let mut unsent = error;
             unsent.code = crate::provider::NETWORK_UNAVAILABLE;
             unsent
         }
         Some(_) => error,
     }
+}
+/// The error of a refused or unanswered owner submission ([`state_refusal`]).
+fn submit_refusal(error: Error) -> Error {
+    state_refusal(
+        error,
+        "Owner submission is uncertain",
+        "resume this exact workflow ID",
+    )
+}
+/// The error of a refused or unanswered owner preparation ([`state_refusal`]): the server's own
+/// refusal, such as a 503 `sending_unavailable` and its advice, reaches the owner.
+fn prepare_refusal(error: Error) -> Error {
+    state_refusal(
+        error,
+        "Owner preparation is unavailable",
+        "retain this workflow ID",
+    )
+}
+/// The error of a refused or unanswered activation ([`state_refusal`]).
+fn activation_refusal(error: Error) -> Error {
+    state_refusal(
+        error,
+        "Owner activation is uncertain",
+        "retain this activation ID and source consent",
+    )
 }
 
 #[cfg(test)]
@@ -2432,7 +2531,38 @@ mod submit_refusal_tests {
             assert_eq!(typed.api_code.as_deref(), Some(code));
             assert!(typed.message.contains("The owner transaction expired"));
         }
-        // A pending transaction is the one typed answer that stays uncertain.
+        // A transaction that the server ended without a result is uncertain too: the server
+        // did not read whether it applied.
+        let ended = submit_refusal(Error::refused(
+            409,
+            "owner_transaction_ended",
+            "The owner transaction can no longer apply, and its result was not read",
+        ));
+        assert_eq!((ended.code, ended.status), (5, Some(409)));
+        assert_eq!(ended.api_code.as_deref(), Some("owner_transaction_ended"));
+        assert!(ended.message.contains("its result was not read"));
+        assert!(ended.message.contains("resume this exact workflow ID"));
+        // The notices of a reply reach the owner as the rail wrote them; a reply without
+        // readable notices gives none.
+        assert_eq!(
+            warning_lines(&json!([
+                {"code":"wallet_expires_soon","message":"The wallet expires in 3 days","details":{"ledgersLeft":51840}},
+                {"code":"other"},
+                {"message":""},
+                "text",
+            ])),
+            ["Warning: The wallet expires in 3 days"]
+        );
+        for none in [Value::Null, json!({}), json!("soon"), json!([])] {
+            assert!(warning_lines(&none).is_empty(), "{none}");
+        }
+        // The answer of a pending step carries its notices in the details of the refusal.
+        let mut noticed = Error::refused(409, "owner_transaction_pending", "pending");
+        assert!(warning_lines(refusal_warnings(&noticed)).is_empty());
+        noticed.details =
+            Some(json!({"warnings":[{"code":"wallet_expires_soon","message":"Soon"}]}));
+        assert_eq!(warning_lines(refusal_warnings(&noticed)), ["Warning: Soon"]);
+        // A pending transaction is a typed answer that stays uncertain.
         let pending = submit_refusal(Error::refused(
             409,
             "owner_transaction_pending",
@@ -2444,14 +2574,103 @@ mod submit_refusal_tests {
             Some("owner_transaction_pending")
         );
         assert!(pending.message.contains("The owner transaction is pending"));
-        // The server sent nothing: the retry code, not the uncertain code.
-        let unsent = submit_refusal(Error::refused(
-            503,
-            "network_unavailable",
-            "Network unavailable",
-        ));
+        // The server states that it sent nothing: the retry code, not the uncertain code.
+        let unavailable = || Error::refused(503, "network_unavailable", "Network unavailable");
+        let unsent = submit_refusal(
+            unavailable().with_details(serde_json::json!({"retry":"same_request_id"})),
+        );
         assert_eq!(unsent.code, crate::provider::NETWORK_UNAVAILABLE);
         assert_eq!(unsent.api_code.as_deref(), Some("network_unavailable"));
+        // The same code without that statement, or with another one, is a refusal like any
+        // other and never the retry code.
+        for other in [
+            unavailable(),
+            unavailable().with_details(serde_json::json!({"retry":"later"})),
+            Error::refused(409, "network_unavailable", "Network unavailable"),
+        ] {
+            let plain = submit_refusal(other);
+            assert_eq!(
+                (plain.code, plain.api_code.as_deref()),
+                (4, Some("network_unavailable"))
+            );
+        }
+    }
+    /// A resumed approval is prepared again only on the server's own statement that it holds
+    /// none. A server error that names the same code leaves the outcome unknown.
+    #[test]
+    fn only_a_decided_answer_states_that_the_approval_is_gone() {
+        let expired = Error::refused(409, "owner_transaction_expired", "The approval expired");
+        assert!(approval_gone(&expired));
+        assert!(approval_gone(&Error::api(404, "Owner request was refused")));
+        let mut unknown = Error::refused(503, "owner_transaction_expired", "The approval expired");
+        unknown.code = Error::uncertain("").code;
+        assert!(!approval_gone(&unknown));
+        assert!(!approval_gone(&Error::uncertain("transport")));
+        assert!(!approval_gone(&Error::refused(
+            409,
+            "owner_transaction_settled",
+            "Settled"
+        )));
+    }
+    /// TASK-1333: Core gives a typed server error of a state-changing request as an uncertain
+    /// error with the server's status, code, text and details. Each state-changing owner request
+    /// keeps them and adds what to keep; only an answer without a code has the rail's own text.
+    #[test]
+    fn a_typed_server_error_stays_uncertain_and_keeps_the_servers_code_and_text() {
+        const HELD: &str = "Every sending account of this server is sending an operation. Nothing was prepared. Send the request again in a few seconds.";
+        let held = || {
+            let mut error = Error::refused(503, "sending_unavailable", HELD)
+                .with_details(serde_json::json!({"reason":"held"}));
+            error.code = Error::uncertain("").code;
+            error
+        };
+        for (refusal, unanswered, keep) in [
+            (
+                prepare_refusal as fn(Error) -> Error,
+                "Owner preparation is unavailable",
+                "retain this workflow ID",
+            ),
+            (
+                submit_refusal,
+                "Owner submission is uncertain",
+                "resume this exact workflow ID",
+            ),
+            (
+                activation_refusal,
+                "Owner activation is uncertain",
+                "retain this activation ID and source consent",
+            ),
+        ] {
+            let error = refusal(held());
+            assert_eq!((error.code, error.status), (5, Some(503)), "{keep}");
+            assert_eq!(error.api_code.as_deref(), Some("sending_unavailable"));
+            assert_eq!(
+                error.message,
+                format!("Allowit returned HTTP 503: {HELD} ({keep})")
+            );
+            assert_eq!(error.detail("reason"), Some("held"));
+            // No answer, and an answer without a code.
+            for untyped in [
+                Error::uncertain("transport"),
+                Error::api(502, "bad gateway"),
+            ] {
+                let error = refusal(untyped);
+                assert_eq!((error.code, error.api_code.as_deref()), (5, None));
+                assert_eq!(error.message, format!("{unanswered}; {keep}"));
+            }
+            // A typed refusal is the server's decision and stays as the server sent it.
+            let typed = refusal(Error::refused(409, "revision_changed", "Another revision"));
+            assert_eq!((typed.code, typed.status), (4, Some(409)));
+            assert_eq!(typed.api_code.as_deref(), Some("revision_changed"));
+            assert!(typed.message.ends_with("Another revision"));
+            // `network_unavailable` is the retry code only when the server states that it sent
+            // nothing. As a server error of unknown outcome it stays uncertain.
+            let mut unknown = Error::refused(503, "network_unavailable", "Network unavailable");
+            unknown.code = Error::uncertain("").code;
+            let unknown = refusal(unknown);
+            assert_eq!(unknown.code, 5);
+            assert_eq!(unknown.api_code.as_deref(), Some("network_unavailable"));
+        }
     }
     #[test]
     fn an_outcome_reports_each_verified_receipt_and_stays_a_selection_document() {
@@ -2474,6 +2693,7 @@ mod submit_refusal_tests {
             signature: None,
             submitted: true,
             receipt: None,
+            prepared_ledger: None,
         };
         // A step without a verified receipt reports none.
         assert_eq!(OwnerReceipt::of(&step), None);

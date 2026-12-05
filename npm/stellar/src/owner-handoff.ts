@@ -46,7 +46,7 @@ export function checkStellarOwnerIntent(v: unknown): asserts v is StellarOwnerIn
     if(new Set([value.owner,value.agent,value.engine]).size!==3) throw new Error();
     const expected=nativeSetupTransaction(value);
     if(expected.toXDR()!==value.transactionXdr||hex(expected.hash())!==value.transactionHash||stellarOwnerDigest(value)!==value.intentDigest) throw new Error();
-  } catch {throw new Error('The owner, signer roles or exact native setup transaction changed. Nothing was signed.');}
+  } catch {throw new Error('The owner, signer roles or exact native setup transaction changed. Prepare a new request in the CLI.');}
 }
 export function parseStellarOwnerIntent(fragment: string): StellarOwnerIntent {
   const v=decodePublicFragment(fragment,STELLAR_OWNER_FRAGMENT);checkStellarOwnerIntent(v);return v;
@@ -54,7 +54,7 @@ export function parseStellarOwnerIntent(fragment: string): StellarOwnerIntent {
 export function checkStellarEngineIdentity(v:StellarOwnerIntent,config:unknown):void {
   if(!config||typeof config!=='object')throw new Error('The configured Stellar engine identity is unavailable.');
   const c=config as Record<string,unknown>;
-  if(c.profile!=='allowit-wallet-v1'||!Array.isArray(c.networks)||!c.networks.includes(v.network)||c.enginePublicKey!==v.engine)throw new Error('The native setup engine differs from the configured Stellar service. Nothing was signed.');
+  if(c.profile!=='allowit-wallet-v1'||!Array.isArray(c.networks)||!c.networks.includes(v.network)||c.enginePublicKey!==v.engine)throw new Error('The native setup engine differs from the configured Stellar service. Do not sign this setup; prepare a new request in the CLI.');
 }
 export function verifyStellarOwnerSignature(v: StellarOwnerIntent, signed: string): void {
   checkStellarOwnerIntent(v);
@@ -93,7 +93,7 @@ export async function verifyFreshStellarOwner(v:StellarOwnerIntent,transport:Own
   const a=await json(response),t=a.thresholds as Record<string,unknown>|undefined,s=a.signers as Array<Record<string,unknown>>|undefined;
   if(a.account_id!==v.owner||a.sequence!==(BigInt(v.sequence)-1n).toString()||a.subentry_count!==0
     ||!t||t.low_threshold!==0||t.med_threshold!==0||t.high_threshold!==0||!Array.isArray(s)||s.length!==1
-    ||s[0].key!==v.owner||s[0].type!=='ed25519_public_key'||s[0].weight!==1) throw new Error('Current owner authority, account sequence or entries differ. Nothing was signed.');
+    ||s[0].key!==v.owner||s[0].type!=='ed25519_public_key'||s[0].weight!==1) throw new Error('Current owner authority, account sequence or entries differ from this setup. Do not sign it; prepare a new request in the CLI.');
 }
 const plain=(v:unknown)=>v&&typeof v==='object'&&!Array.isArray(v)?v as Record<string,unknown>:null;
 /**

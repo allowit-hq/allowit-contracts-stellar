@@ -14,6 +14,7 @@ import { sha256 } from '@noble/hashes/sha256';
 import { canonicalNetwork, networkPassphrase } from './networks.js';
 import { horizonOrigin } from './chain-record.js';
 import { stellarAssetContract } from './stellar-asset.js';
+import { refusal } from './refusal.js';
 /** The action of the owner step that creates the agent's wallet account. */
 export const SET_UP_WALLET = 'set_up_wallet';
 /**
@@ -144,7 +145,7 @@ export function nativeSetupTransaction(terms) {
  * with it, and `nativeSetupOf` builds the setup of given bytes again with it: bytes are a setup only when this
  * builder makes exactly them.
  */
-function buildSetup({ network, owner, sequence, wallet, agent, server, funding, expiresAt, asset }, memo) {
+function buildSetup({ network, owner, sequence, wallet, agent, server, funding, expiresAt, asset }, memo, fee = '100') {
     const issued = issuedAsset(asset);
     roles(owner, wallet, agent, server);
     if (!/^[0-9]{1,19}$/.test(sequence))
@@ -153,7 +154,7 @@ function buildSetup({ network, owner, sequence, wallet, agent, server, funding, 
         throw new Error('The setup time bound is invalid.');
     const signer = (ed25519PublicKey, weight) => ({ ed25519PublicKey, weight });
     const builder = new TransactionBuilder(new Account(owner, sequence), {
-        fee: '100', networkPassphrase: networkPassphrase(network), timebounds: { minTime: 0, maxTime: expiresAt }, memo,
+        fee, networkPassphrase: networkPassphrase(network), timebounds: { minTime: 0, maxTime: expiresAt }, memo,
     })
         .addOperation(Operation.createAccount({ destination: wallet, startingBalance: decimal(walletStartingBalance(funding, issued !== null)) }));
     if (issued) {
@@ -171,7 +172,7 @@ function buildSetup({ network, owner, sequence, wallet, agent, server, funding, 
     }))
         .build();
 }
-export function nativeSetupOf(payload, network) {
+export function nativeSetupOf(payload, network, recorded = false) {
     let tx;
     try {
         const parsed = TransactionBuilder.fromXDR(payload, networkPassphrase(network));
@@ -236,12 +237,82 @@ export function nativeSetupOf(payload, network) {
         const sequence = BigInt(tx.sequence) - 1n, expiresAt = Number(tx.timeBounds?.maxTime);
         if (sequence < 0n || tx.memo.type !== 'hash')
             return null;
-        const rebuilt = buildSetup({ network, owner, sequence: sequence.toString(), wallet, agent, server, funding: facts.funding, expiresAt, asset: facts.asset }, tx.memo);
+        const paid = BigInt(tx.fee), count = BigInt(tx.operations.length);
+        if (recorded && (paid % count !== 0n || paid / count < 100n))
+            return null;
+        const rebuilt = buildSetup({ network, owner, sequence: sequence.toString(), wallet, agent, server, funding: facts.funding, expiresAt, asset: facts.asset }, tx.memo, recorded ? (paid / count).toString() : '100');
         return hex(rebuilt.hash()) === hex(tx.hash()) ? facts : null;
     }
     catch {
         return null;
     }
+}
+/** The time bound of a transaction of this network, a Unix time: the ledger applies its bytes until then. Null without one. */
+export function validUntilOf(payload, network) {
+    try {
+        const tx = TransactionBuilder.fromXDR(payload, networkPassphrase(network));
+        const until = 'innerTransaction' in tx ? NaN : Number(tx.timeBounds?.maxTime);
+        return Number.isSafeInteger(until) && until > 0 ? until : null;
+    }
+    catch {
+        return null;
+    }
+}
+/** The problem type of Horizon's answer for a resource that it does not hold. */
+const HORIZON_NOT_FOUND = 'https://stellar.org/horizon-errors/not_found';
+/** Base units of an amount that Horizon reports, or null for another value. */
+const reported = (value) => typeof value === 'string' ? stroops(value) : null;
+/**
+ * What an account can send now of XLM, in stroops: its XLM above its own reserve and what it offers for sale. Null
+ * when the account record lacks a field that the reserve and the liabilities need: a partial record could refuse an
+ * owner who can pay, or pass one who cannot, so the caller stops as for a failed read.
+ */
+export function spendableXlm(account) {
+    const lines = balanceLines(account);
+    const native = lines?.filter(entry => entry.asset_type === 'native');
+    const count = (value) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
+    if (!native || native.length !== 1)
+        return null;
+    const balance = reported(native[0].balance), selling = reported(native[0].selling_liabilities);
+    const subentries = count(account.subentry_count), sponsoring = count(account.num_sponsoring), sponsored = count(account.num_sponsored);
+    if (balance === null || selling === null || subentries === null || sponsoring === null || sponsored === null)
+        return null;
+    // An account cannot have more sponsored entries than it has entries: such a record establishes nothing.
+    const entries = 2n + subentries + sponsoring - sponsored;
+    if (entries < 0n)
+        return null;
+    const spendable = balance - selling - entries * BASE_RESERVE;
+    return spendable > 0n ? spendable : 0n;
+}
+/**
+ * The balance lines of an account record, or null when the list is not one that Horizon gives: each entry is an
+ * object with its asset type, and a line of an issued asset names its code and its issuer.
+ */
+function balanceLines(account) {
+    if (!Array.isArray(account.balances) || !account.balances.every(object))
+        return null;
+    const lines = account.balances;
+    const issued = (entry) => entry.asset_type === 'credit_alphanum4' || entry.asset_type === 'credit_alphanum12';
+    return lines.every(entry => typeof entry.asset_type === 'string' && (!issued(entry) || (typeof entry.asset_code === 'string' && typeof entry.asset_issuer === 'string'))) ? lines : null;
+}
+/**
+ * What an account can send now of an issued asset, in base units: its balance less what it offers for sale, and 0
+ * without a trustline. `frozen` when the issuer has not authorized the account to send the asset: a line that may
+ * only maintain its liabilities sends nothing either. Null when the balance list is malformed, when it holds more
+ * than one line of the asset, or when the line lacks its balance, its liabilities or its authorization.
+ */
+function spendableAsset(account, asset) {
+    const held = balanceLines(account)?.filter(entry => entry.asset_type === asset.getAssetType() && entry.asset_code === asset.getCode() && entry.asset_issuer === asset.getIssuer());
+    if (!held || held.length > 1)
+        return null;
+    if (!held.length)
+        return 0n;
+    const balance = reported(held[0].balance), selling = reported(held[0].selling_liabilities);
+    if (balance === null || selling === null || typeof held[0].is_authorized !== 'boolean')
+        return null;
+    if (!held[0].is_authorized)
+        return 'frozen';
+    return balance > selling ? balance - selling : 0n;
 }
 /** True when a decorated signature is `account`'s signature over `digest`, with the hint that the network matches to that key. */
 function signs(account, digest, decorated) {
@@ -251,6 +322,11 @@ function signs(account, digest, decorated) {
 /**
  * Prepares the setup of the wallet account of an agent: one transaction from the owner's own sequence. The account's
  * own key is random; it signs the creation once, beside the owner, in `complete`.
+ *
+ * It first reads the owner's account, and refuses before any signature a setup that the account cannot pay for. An
+ * owner address without an account on the network is `owner_account_unfunded`. An account that cannot send the XLM
+ * that the wallet starts with and the fee of the setup, or the funding in an issued asset, is `owner_balance_low`.
+ * Each refusal is a `StepRefusal` with that code, and its message says what the owner does next.
  */
 export async function prepareNativeSetup({ network, owner, agent, server, amount, asset, fetch: send = fetch }) {
     const id = canonicalNetwork(network), base = horizonOrigin(network);
@@ -260,7 +336,16 @@ export async function prepareNativeSetup({ network, owner, agent, server, amount
     if (funding === null)
         throw new Error(`Enter an amount of ${assetOf(issuedAsset(asset)).symbol} with at most seven decimals.`);
     const passphrase = networkPassphrase(id);
+    const issued = issuedAsset(asset);
     const read = await send(`${base}/accounts/${owner}`, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(15_000) }).catch(() => null);
+    // The network holds no account for an address that never received funds: Horizon answers 404 with its own
+    // not_found problem type. Any other 404, such as a proxy's, is a failed read.
+    if (read?.status === 404) {
+        const problem = await read.json().catch(() => null);
+        if (object(problem) && problem.status === 404 && problem.type === HORIZON_NOT_FOUND)
+            throw refusal('owner_account_unfunded', `The network holds no account for the owner address. Send XLM to ${owner} to create the account, then set up the wallet again.`);
+        throw new Error('The owner account could not be read from the network.');
+    }
     const account = read?.ok ? await read.json().catch(() => null) : null;
     if (!object(account) || account.account_id !== owner || typeof account.sequence !== 'string' || !/^[0-9]{1,19}$/.test(account.sequence))
         throw new Error('The owner account could not be read from the network.');
@@ -269,30 +354,78 @@ export async function prepareNativeSetup({ network, owner, agent, server, amount
     const requestId = `wallet-${hex(setupKey.rawPublicKey()).slice(0, 32)}`;
     const tx = nativeSetupTransaction({ network: id, owner, sequence: account.sequence, wallet, agent, server, funding, requestId, expiresAt: Math.floor(Date.now() / 1000) + 300, asset });
     const hash = hex(tx.hash()), expiresAt = Number(tx.timeBounds?.maxTime);
+    // The owner's account pays what the wallet starts with and the fee of this transaction, and keeps its own reserve.
+    // A record without every field that the check needs establishes nothing: the setup stops as a failed read.
+    const unread = () => new Error('The balance of the owner account could not be read from the network.');
+    const spendable = spendableXlm(account), starting = walletStartingBalance(funding, issued !== null), fee = BigInt(tx.fee), needed = starting + fee;
+    if (spendable === null)
+        throw unread();
+    if (spendable < needed) {
+        const parts = issued
+            ? `${plainDecimal(WALLET_RESERVE + TRUSTLINE_RESERVE)} XLM that the network locks in the wallet and its ${issued.getCode()} trustline, ${plainDecimal(WALLET_FEE_FLOAT)} XLM for network fees and ${plainDecimal(fee)} XLM of setup fee`
+            : `${plainDecimal(funding)} XLM of funding, ${plainDecimal(WALLET_RESERVE)} XLM that the network locks in the wallet, ${plainDecimal(WALLET_FEE_FLOAT)} XLM for the fees of your own steps and ${plainDecimal(fee)} XLM of setup fee`;
+        throw refusal('owner_balance_low', `The owner account can spend ${plainDecimal(spendable)} XLM above its own reserve, and this setup needs ${plainDecimal(needed)} XLM: ${parts}. Add XLM to the owner account${issued ? '' : ' or lower the funding'}, then set up the wallet again.`);
+    }
+    // The owner's account also pays the funding of a wallet of an issued asset. The issuer of an asset pays it without a balance.
+    if (issued && funding > 0n && issued.getIssuer() !== owner) {
+        const held = spendableAsset(account, issued);
+        if (held === null)
+            throw unread();
+        if (held === 'frozen')
+            throw refusal('owner_balance_low', `The issuer of ${issued.getCode()} has not authorized the owner account to send it, so the owner account cannot fund this wallet. Ask the issuer to authorize the account, or set up the wallet with funding 0 and fund it from another account.`);
+        if (held < funding)
+            throw refusal('owner_balance_low', `The owner account can send ${plainDecimal(held)} ${issued.getCode()}, and this setup funds the wallet with ${plainDecimal(funding)} ${issued.getCode()}. Add ${issued.getCode()} to the owner account or lower the funding, then set up the wallet again.`);
+    }
     return {
         wallet,
         step: { action: SET_UP_WALLET, payload: tx.toXDR(), hash, expiresAt },
         complete(ownerSigned) {
             const signed = TransactionBuilder.fromXDR(ownerSigned, passphrase);
-            if ('innerTransaction' in signed || !currentEnvelope(ownerSigned) || hex(signed.hash()) !== hash || signed.signatures.length !== 1)
-                throw new Error('The wallet returned another transaction. Nothing was sent.');
+            if ('innerTransaction' in signed || !currentEnvelope(ownerSigned) || hex(signed.hash()) !== hash)
+                throw refusal('wallet_signed_other_transaction', 'The wallet returned another transaction, or another envelope form, than this setup. Sign the setup again.');
+            if (signed.signatures.length !== 1)
+                throw refusal('wallet_signing_failed', `The wallet returned the setup with ${signed.signatures.length} signatures, and it takes the owner account's one signature. Sign the setup again.`);
             // The one signature must be the owner's: the transaction hash leaves signatures out, so another key's signature
-            // would pass the check above and the network would refuse the setup.
+            // would pass the check above and the network would refuse the setup. The bytes show that the owner's signature
+            // is absent; they do not show who signed.
             if (!signs(owner, signed.hash(), signed.signatures[0]))
-                throw new Error('The wallet signed with another account than the owner. Nothing was saved or sent; sign with the owner account.');
+                throw refusal('wallet_signing_failed', 'The signature that the wallet returned is not the owner account\'s signature of this setup. Select the owner account in the wallet and sign again.');
             signed.sign(setupKey);
             return signed.toXDR();
         },
     };
 }
 /**
+ * What differs between the setup that `payload` is and the wallet account that the owner asked for: a text for the
+ * owner, or null when the setup is the owner's request. `payload` is a setup of this network; a caller checks that
+ * first. The owner's account pays the setup, the agent's key becomes the wallet's agent signer, and the wallet holds
+ * `asset` and starts with `amount` of it for the agent's payments.
+ */
+export function nativeSetupDifference(setup, asked) {
+    const wanted = assetOf(issuedAsset(asked.asset));
+    if (setup.owner !== asked.owner)
+        return `The step sets the wallet account up from the account ${setup.owner}, not from your account ${asked.owner}.`;
+    // The agent's key can pay with the server: a setup is compared only with an agent key that the owner reviewed.
+    if (asked.agent === undefined)
+        return `The step sets the wallet account up for the agent key ${setup.agent}. This page named no agent key that you reviewed.`;
+    if (setup.agent !== asked.agent)
+        return `The step sets the wallet account up for the agent key ${setup.agent}. You asked for the agent key ${asked.agent}.`;
+    if (setup.asset.symbol !== wanted.symbol || setup.asset.issuer !== wanted.issuer)
+        return `The step sets up a wallet account that holds ${assetLabel(setup.asset)}. You asked for ${assetLabel(wanted)}.`;
+    const amount = asked.amount === undefined ? 0n : stroops(asked.amount);
+    if (amount === null || setup.funding !== amount)
+        return `The step funds the wallet account with ${plainDecimal(setup.funding)} ${setup.asset.symbol}. You asked for ${asked.amount ?? '0'} ${wanted.symbol}.`;
+    return null;
+}
+/**
  * What signed setup bytes are: their hash, their roles, the asset of their wallet, the amount of that asset that they
  * fund it with, as decimal text, and their own time bound. Null for bytes that are no setup of this network. The
- * signed bytes decide; saved metadata is unsigned.
+ * signed bytes decide; saved metadata is unsigned. `recorded` reads a setup of the ledger history with the fee that it
+ * paid (`nativeSetupOf`).
  */
-export function signedNativeSetupOf(signedPayload, network) {
+export function signedNativeSetupOf(signedPayload, network, recorded = false) {
     const id = canonicalNetwork(network);
-    const setup = id ? nativeSetupOf(signedPayload, id) : null;
+    const setup = id ? nativeSetupOf(signedPayload, id, recorded) : null;
     if (!id || !setup)
         return null;
     try {
@@ -339,16 +472,17 @@ const assetLabel = (asset) => asset.issuer === null ? asset.symbol : `${asset.sy
  * Core's `keypairSetup.checkAsset`. `payload` is signed setup bytes, which must set up a wallet of that asset, or the
  * funding step that the server prepared, which must pay the wallet in it, in the encoding that the rail builds. Throws
  * an error whose `code` is `asset_mismatch` otherwise, for a payload that is neither, and when `asset` is no Stellar
- * asset. The check is of the asset only.
+ * asset. The check is of the asset only. It signs and sends nothing, and its texts say nothing of the steps before it:
+ * the SDK also calls it on a setup that the owner has just signed.
  */
 export function checkNativeAsset(payload, network, asset) {
-    const refused = (message) => Object.assign(new Error(message), { code: 'asset_mismatch' });
+    const refused = (message) => refusal('asset_mismatch', message);
     let issued;
     try {
         issued = issuedAsset(asset);
     }
     catch {
-        throw refused('The asset of the reviewed policy is not a Stellar asset. Nothing was signed; a saved setup stays saved.');
+        throw refused('The asset of the reviewed policy is not a Stellar asset. This check sent nothing; a saved setup stays saved.');
     }
     const expected = assetOf(issued);
     const setup = signedNativeSetupOf(payload, network);
@@ -359,10 +493,10 @@ export function checkNativeAsset(payload, network, asset) {
     }
     const funding = nativeFundingAssetOf(payload, network);
     if (!funding)
-        throw refused('These bytes are neither a signed wallet setup nor a wallet funding step of this network, so their asset cannot be read. Nothing was signed; a saved setup stays saved.');
+        throw refused('These bytes are neither a signed wallet setup nor a wallet funding step of this network, so their asset cannot be read. This check sent nothing; a saved setup stays saved.');
     const builds = issued ?? Asset.native();
     if (!funding.equals(builds) || funding.getAssetType() !== builds.getAssetType())
-        throw refused(`The funding step pays in ${assetLabel(assetOf(funding.isNative() ? null : funding))}, and the reviewed policy pays in ${assetLabel(expected)}. Nothing was signed.`);
+        throw refused(`The funding step pays in ${assetLabel(assetOf(funding.isNative() ? null : funding))}, and the reviewed policy pays in ${assetLabel(expected)}. This funding step is unsigned; do not sign it.`);
 }
 /** Sends signed setup bytes to Horizon. The ledger of the successful transaction, or null without a certain answer. */
 export async function sendNativeSetup(network, signedPayload, hash, send = fetch) {

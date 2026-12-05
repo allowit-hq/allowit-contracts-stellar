@@ -55,7 +55,10 @@ function ledger({send = 'ok'} = {}) {
       return state.send === 'failed' ? json({}, 400) : json({hash, successful: true, ledger: state.ledger});
     }
     if (pathname === '/') return json({history_latest_ledger_closed_at: new Date().toISOString()});
-    if (pathname === `/accounts/${roles.owner}`) return json({account_id: roles.owner, sequence: '41'});
+    // The owner's account as Horizon reports it: every field of its reserve, and enough XLM and USDC for the setups of these tests.
+    if (pathname === `/accounts/${roles.owner}`) return json({account_id: roles.owner, sequence: '41', subentry_count: 1, num_sponsoring: 0, num_sponsored: 0, balances: [
+      {asset_type: 'credit_alphanum4', asset_code: usdc.symbol, asset_issuer: usdc.issuer, balance: '10000.0000000', buying_liabilities: '0.0000000', selling_liabilities: '0.0000000', is_authorized: true, is_authorized_to_maintain_liabilities: true},
+      {asset_type: 'native', balance: '10000.0000000', buying_liabilities: '0.0000000', selling_liabilities: '0.0000000'}]});
     if (pathname.startsWith('/accounts/')) {
       const account = pathname.split('/').pop();
       const created = [...state.held.values()].find(record => record.successful && nativeSetupOf(record.signed, network)?.wallet === account);
@@ -181,7 +184,7 @@ test('the rail checks that a funding step pays the wallet in the reviewed asset,
   assert.equal(long.getAssetType(), 'credit_alphanum12');
   refused(funding([pay(long)]), {...usdc});
   // A setup of another asset stays saved: its refusal says so.
-  assert.throws(() => check(funding([pay(Asset.native())]), network, usdc), error => /Nothing was signed/.test(error.message));
+  assert.throws(() => check(funding([pay(Asset.native())]), network, usdc), error => /This funding step is unsigned; do not sign it\.$/.test(error.message));
 });
 
 test('a setup that moves another asset, another amount or another XLM balance than its wallet takes is not read as one', () => {
@@ -376,7 +379,7 @@ test('the owner signs once: the new account countersigns and the network takes t
   assert.equal(signedNativeSetupOf(rehinted.toXDR(), network), null, 'the owner signature under another hint');
   const ownerOnly = TransactionBuilder.fromXDR(resigned([owner]), Networks.TESTNET);
   ownerOnly.signatures[0].hint.value = Buffer.alloc(4);
-  assert.throws(() => prepared.complete(ownerOnly.toXDR()), /another account than the owner/);
+  assert.throws(() => prepared.complete(ownerOnly.toXDR()), error => error.code === 'wallet_signing_failed' && /is not the owner account's signature of this setup/.test(error.message));
   assert.ok(signedNativeSetupOf(walletSignature()(TransactionBuilder.fromXDR(resigned([owner]), Networks.TESTNET)), network));
   assert.equal(signedNativeSetupOf(signedPayload, 'stellar:other'), null);
   // Each setup makes a new account: the key is random and nothing keeps it.
@@ -384,7 +387,7 @@ test('the owner signs once: the new account countersigns and the network takes t
   assert.notEqual(second.wallet, prepared.wallet);
   // A wallet that returns another transaction, or an unsigned one, is refused before anything is sent.
   assert.throws(() => second.complete(nativeSetupTransaction(terms(Keypair.random().publicKey())).toXDR()), /another transaction/);
-  assert.throws(() => second.complete(second.step.payload), /another transaction/);
+  assert.throws(() => second.complete(second.step.payload), error => error.code === 'wallet_signing_failed' && /with 0 signatures/.test(error.message));
   for (const amount of ['-1', '1.00000001', 'all']) await assert.rejects(prepareNativeSetup({network, ...roles, amount, fetch}), /at most seven decimals/);
   assert.equal(state.posted.length, 1);
 });
@@ -577,7 +580,7 @@ test('a setup signed by another account than the owner is refused before it is s
   const prepared = await prepareNativeSetup({network, ...roles, amount: '5', fetch});
   const tx = TransactionBuilder.fromXDR(prepared.step.payload, Networks.TESTNET);
   tx.sign(stranger);
-  assert.throws(() => prepared.complete(tx.toXDR()), /another account than the owner/);
+  assert.throws(() => prepared.complete(tx.toXDR()), error => error.code === 'wallet_signing_failed' && /is not the owner account's signature of this setup\. Select the owner account in the wallet and sign again\.$/.test(error.message));
   assert.equal(chain.posted.length, 0);
   // The owner then signs, and the setup goes through.
   const signedPayload = prepared.complete(await ownerSigns([])(prepared.step));

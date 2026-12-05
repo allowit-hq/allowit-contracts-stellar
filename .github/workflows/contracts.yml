@@ -65,8 +65,8 @@ jobs:
           rustup target add wasm32v1-none --toolchain 1.98.0
       - name: Build all contract Wasm
         run: scripts/build-contracts.sh
-      - name: Require the committed Common Wasm hash
-        run: git diff --exit-code crates/allowit-stellar/allowit_common_policy_engine.wasm.sha256
+      - name: Require the committed Common and Simple Wasm hashes
+        run: git diff --exit-code crates/allowit-stellar/allowit_common_policy_engine.wasm.sha256 crates/allowit-stellar/allowit_simple_policy_engine.wasm.sha256
       - name: Local authorization and custody regressions
         run: |
           cargo test --workspace --locked --no-run
@@ -74,8 +74,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 12.11.2
+      # The tests of the browser package run its signing element, which needs the package's locked dependencies.
+      - name: Install the locked packages of the browser package
+        run: pnpm --dir npm/stellar install --frozen-lockfile --ignore-scripts
       - name: Verify browser owner transaction admission
-        run: scripts/no-network.sh node --test npm/stellar/tests/owner-verifier.test.mjs
+        run: scripts/no-network.sh node --test --experimental-test-module-mocks npm/stellar/tests/*.test.mjs
       - name: Native administration and release automation regressions
         run: |
           python3 -m venv "$RUNNER_TEMP/wallet-admin"

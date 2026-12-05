@@ -1,7 +1,9 @@
+import type {OwnerStep} from '@allowit/core';
 import {canonicalNetwork, networkPassphrase, strkey} from '../plugin.js';
 import {base, emit, expiry, h, type Data} from './base.js';
 import {link} from './display.js';
-import {APPROVE_POLICY, SET_UP_WALLET, TRUSTLINE_RESERVE, WALLET_FEE_FLOAT, WALLET_RESERVE, approvalMessage, nativeSetupOf, policyApproval} from '../native-wallet.js';
+import {StepRefusal, refusal} from '../refusal.js';
+import {APPROVE_POLICY, SET_UP_WALLET, TRUSTLINE_RESERVE, WALLET_FEE_FLOAT, WALLET_RESERVE, approvalMessage, nativeSetupDifference, nativeSetupOf, policyApproval, validUntilOf} from '../native-wallet.js';
 
 /** XLM text of stroops, without trailing zeros. */
 /** Base units as a decimal amount with its unit. XLM and every issued asset have seven decimals. */
@@ -9,12 +11,21 @@ const units = (value: bigint, symbol: string) => `${value / 10_000_000n}${value 
 const xlm = (value: bigint) => units(value, 'XLM');
 
 
+export {StepRefusal};
 type Failure = {code: string; message: string};
-const failure = (error: unknown, code: string): Failure => ({code: String((error as {code?: unknown})?.code ?? code), message: error instanceof Error ? error.message : String(error)});
+/** The catalogue code of a failure that the element did not refuse itself: before the wallet connects, and after. */
+type Fallback = 'wallet_unavailable' | 'wallet_signing_failed';
+/**
+ * The failure that an element reports. Its code is the code of a refusal that this package made itself, or else
+ * `fallback`, the catalogue code of the step. An error from elsewhere, such as a wallet library's, never names the
+ * code, also when its own `code` has the spelling of a catalogue code.
+ */
+export const failure = (error: unknown, fallback: Fallback): Failure =>
+  ({code: error instanceof StepRefusal ? error.code : fallback, message: error instanceof Error ? error.message : String(error)});
 const hex = (bytes: Uint8Array) => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 
-/** The owner step that the server prepared. `payload` is a base64 transaction envelope; `hash` is its transaction hash. */
-export interface OwnerStep {action: string; payload: string; hash: string; expiresAt: number; explorer?: string | null}
+/** The owner step that the server prepared: Core's type. `payload` is a base64 transaction envelope; `hash` is its transaction hash. */
+export type {OwnerStep};
 export function ownerStep(value: unknown): OwnerStep | null {
   if (!value || typeof value !== 'object') return null;
   const v = value as Record<string, unknown>;
@@ -35,23 +46,65 @@ export async function payloadHash(payload: string, network: string): Promise<str
  * signature by `owner` over that hash.
  */
 export async function signedPayloadValid(signed: string, network: string, hash: string, owner: string): Promise<boolean> {
+  return await signedPayloadProblem(signed, network, hash, owner) === null;
+}
+
+/**
+ * Why the wallet's signed envelope is not the reviewed step signed by `owner`, or null when it is. Each answer names
+ * only what the envelope shows: `unreadable` for bytes that are no transaction of `network`, `other_transaction` for
+ * another transaction than the reviewed one, and `no_owner_signature` when no signature is the owner's signature of
+ * the reviewed hash. The envelope never shows who else signed: a signature carries a four-byte hint and no key, so a
+ * signature without the owner's hint proves only that the owner's signature is absent.
+ */
+export type SignedPayloadProblem = 'unreadable' | 'other_transaction' | 'no_owner_signature';
+export async function signedPayloadProblem(signed: string, network: string, hash: string, owner: string): Promise<SignedPayloadProblem | null> {
   try {
     const {Keypair, TransactionBuilder} = await import('@stellar/stellar-sdk/base');
     const tx = TransactionBuilder.fromXDR(signed, networkPassphrase(network));
     const digest = tx.hash();
-    if (hex(digest) !== hash) return false;
+    if (hex(digest) !== hash) return 'other_transaction';
     const key = Keypair.fromPublicKey(owner);
     // XDR opaque values wrap their bytes in `value`.
     const bytes = (v: unknown) => Uint8Array.from((v instanceof Uint8Array ? v : (v as {value: Uint8Array}).value));
     const hint = hex(bytes(key.signatureHint()));
-    return tx.signatures.some(s => hex(bytes(s.hint)) === hint && key.verify(digest as never, bytes(s.signature) as never));
-  } catch {return false;}
+    return tx.signatures.some(s => hex(bytes(s.hint)) === hint && key.verify(digest as never, bytes(s.signature) as never)) ? null : 'no_owner_signature';
+  } catch {return 'unreadable';}
 }
 
-/** CAIP-122 sign-in text: the first line names this site, the second line is the signing account. */
-export function signInMessageFor(message: string, address: string, host: string): boolean {
-  const lines = message.split('\n');
-  return lines.length > 2 && lines[0].startsWith(`${host} wants you to sign in with your `) && lines[0].endsWith(' account:') && lines[1] === address;
+/**
+ * The check that every transaction step passes before the wallet opens: the step is the owner's request. The host
+ * says what the owner asked for in `data.intent` (Core's `OwnerIntent`), from the owner's own input on its page; a step
+ * without one is not signed. A wallet account's setup is compared here, with the setup builder of this package. Every
+ * other step goes to the verifier with the page's own reads of the public ledger history. Resolves with the owner's
+ * account, which signs. Rejects with a text that says what the step does and the code `owner_step_differs`, or
+ * `network_unavailable` when the network could not be read.
+ */
+export async function ownerStepCheck(network: string, step: OwnerStep, data: Data, send: typeof fetch = fetch): Promise<string> {
+  const {ownerIntentOf, chainFacts, verifyOwnerStep, OwnerStepRefused} = await import('../owner-verifier.js');
+  const intent = ownerIntentOf(data.intent);
+  if (!intent) throw refusal('owner_step_differs', 'This page did not say what you asked for with this step, so the step cannot be compared with your request. This step was not signed.');
+  if (!strkey(intent.owner) || (typeof data.owner === 'string' && data.owner !== intent.owner))
+    throw refusal('owner_step_differs', 'This step is for another account than the signed-in owner. This step was not signed.');
+  try {
+    if (step.action === SET_UP_WALLET) {
+      const setup = nativeSetupOf(step.payload, network);
+      // The bytes are valid until the time that the page states, and for five minutes at most, as every owner step.
+      const bound = (until: number | null) => until !== step.expiresAt ? 'The step is valid until another time than this page states.'
+        : until - Math.floor(Date.now() / 1000) > 300 ? 'The step stays valid for longer than five minutes.' : null;
+      const difference = intent.action !== 'create_wallet' || intent.walletKind !== 'native' ? 'The step sets up a wallet account. You asked for another step.'
+        : setup ? nativeSetupDifference(setup, {owner: intent.owner, agent: intent.agent, amount: intent.amount, asset: intent.reviewed.asset}) ?? bound(validUntilOf(step.payload, network))
+          : 'The step is no setup of a wallet account.';
+      if (difference !== null) throw new OwnerStepRefused(difference);
+      return intent.owner;
+    }
+    await verifyOwnerStep({network, action: step.action, transactionXdr: step.payload, transactionHash: step.hash, expiresAt: step.expiresAt},
+      intent, await chainFacts(network, intent, send));
+  } catch (error) {
+    // A refusal of the comparison says of this step only that it was not signed: an earlier step of the run can have signed.
+    if (error instanceof OwnerStepRefused) throw refusal(error.code, error.code === 'owner_step_differs' ? `${error.message} This step was not signed.` : error.message);
+    throw error;
+  }
+  return intent.owner;
 }
 
 function button(text: string, onClick: () => void): HTMLButtonElement {
@@ -72,22 +125,28 @@ export function walletSignInElement() {
       const go = button(typeof pending === 'string' ? 'Approve the sign-in message' : 'Sign in with a Stellar wallet', async () => {
         const message = (this.data as Data | undefined)?.message;
         go.disabled = true; status.textContent = 'Waiting for the wallet…';
+        // A failure before the wallet connects is its availability; after it, the signature of the message.
+        let phase: Fallback = 'wallet_unavailable';
         try {
-          if (!id || (message != null && typeof message !== 'string')) throw Object.assign(new Error('The sign-in request is invalid.'), {code: 'invalid'});
-          const {connectWallet, signWalletMessage} = await import('./wallet.js');
+          if (!id || (message != null && typeof message !== 'string')) throw refusal('sign_in_expired', 'The sign-in request is invalid. Start the sign-in again.');
+          const {checkSignIn, connectWallet, signInWithWallet} = await import('./wallet.js');
+          // The package's full challenge check runs before the wallet opens: the wallet is asked for nothing when
+          // the message is any other text than the server's whole sign-in text for this site, inside its time.
+          if (message != null) checkSignIn(message);
           const address = await connectWallet(id);
+          phase = 'wallet_signing_failed';
           if (message == null) {
             status.textContent = '';
             emit(this, 'allowit-signed-in', {address});
             return;
           }
-          if (!signInMessageFor(message, address, location.host)) throw Object.assign(new Error('The sign-in message does not match this site and account. Nothing was signed.'), {code: 'invalid'});
-          const signature = await signWalletMessage(message, address, id);
+          // The same check holds the text to the account that the wallet connected, before the wallet signs.
+          const signature = await signInWithWallet(message, address, id);
           status.textContent = '';
           emit(this, 'allowit-signed-in', {address, signature});
         } catch (error) {
           status.textContent = error instanceof Error ? error.message : String(error);
-          emit(this, 'allowit-error', failure(error, 'wallet'));
+          emit(this, 'allowit-error', failure(error, phase));
         } finally {go.disabled = false;}
       });
       go.disabled = !id;
@@ -124,7 +183,10 @@ export function ownerSignElement() {
         const sign = button('Sign the approval', async () => {
           sign.disabled = true; status.textContent = 'Waiting for the wallet…';
           try {
-            if (step.expiresAt <= Date.now() / 1000) throw Object.assign(new Error('This owner step expired. Prepare it again.'), {code: 'expired'});
+            if (step.expiresAt <= Date.now() / 1000) throw refusal('wallet_signing_failed', 'This approval expired before it was signed. Prepare it again.');
+            // A host states an intent only with a request that signs a transaction. A message approval under such a
+            // request is another step than the owner asked for, whatever its message names.
+            if (data.intent !== undefined) throw refusal('owner_step_differs', 'The step asks you to approve a policy with a signed message. You asked for a step that signs a transaction. This step was not signed.');
             const {connectWallet, signWalletMessage} = await import('./wallet.js');
             const owner = typeof data.owner === 'string' && strkey(data.owner) ? data.owner : await connectWallet(id);
             const signedPayload = await signWalletMessage(message, owner, id);
@@ -132,7 +194,7 @@ export function ownerSignElement() {
             emit(this, 'allowit-signed', {signedPayload, hash: step.hash});
           } catch (error) {
             status.textContent = error instanceof Error ? error.message : String(error);
-            emit(this, 'allowit-error', failure(error, 'sign'));
+            emit(this, 'allowit-error', failure(error, 'wallet_signing_failed'));
           } finally {sign.disabled = false;}
         });
         this.replaceChildren(h('dl', {class: 'owner-step'}, ...rows), h('div', {class: 'actions'}, sign, cancel), status);
@@ -166,23 +228,26 @@ export function ownerSignElement() {
       const sign = button('Sign in wallet', async () => {
         sign.disabled = true; status.textContent = 'Checking the transaction…';
         try {
-          if (step.expiresAt <= Date.now() / 1000) throw Object.assign(new Error('This owner step expired. Prepare it again.'), {code: 'expired'});
-          if (await payloadHash(step.payload, id) !== step.hash) throw Object.assign(new Error('The transaction differs from the reviewed step. Nothing was signed.'), {code: 'mismatch'});
-          const expected = data.expected;
-          if (expected && typeof expected === 'object') {
-            const {verifyAdkOwnerStep} = await import('../owner-verifier.js');
-            await verifyAdkOwnerStep({network: id, action: step.action as never, transactionXdr: step.payload, transactionHash: step.hash, expiresAt: step.expiresAt}, expected as never);
-          }
-          const {connectWallet, signWalletTransaction} = await import('./wallet.js');
-          const owner = typeof data.owner === 'string' && strkey(data.owner) ? data.owner : await connectWallet(id);
+          if (step.expiresAt <= Date.now() / 1000) throw refusal('owner_transaction_expired', 'This owner step expired before it was signed. Prepare it again.');
+          if (await payloadHash(step.payload, id) !== step.hash) throw refusal('review_differs', 'The transaction differs from the reviewed step, so this step was not signed. Prepare it again.');
+          // The step is compared with what the owner asked for before the wallet opens. The owner's account of that
+          // request signs.
+          const owner = await ownerStepCheck(id, step, data);
+          const {signWalletTransaction} = await import('./wallet.js');
+          // The owner cancelled while the ledger was read: an element that its host removed opens no wallet.
+          if (!this.isConnected) return;
           status.textContent = 'Waiting for the wallet…';
           const signedPayload = await signWalletTransaction(step.payload, owner, id);
-          if (!await signedPayloadValid(signedPayload, id, step.hash, owner)) throw Object.assign(new Error('The wallet returned another transaction or no owner signature. Nothing was sent.'), {code: 'mismatch'});
+          // The envelope shows another transaction, or no owner signature. It never shows another signer.
+          const problem = await signedPayloadProblem(signedPayload, id, step.hash, owner);
+          if (problem === 'other_transaction') throw refusal('wallet_signed_other_transaction', 'The wallet returned another transaction than the reviewed step. Its bytes were not sent; sign the reviewed step again.');
+          if (problem === 'unreadable') throw refusal('wallet_signing_failed', 'The wallet returned bytes that are no transaction of this network. They were not sent; sign the reviewed step again.');
+          if (problem) throw refusal('wallet_signing_failed', 'The wallet returned the step without the signature of the owner account. Its bytes were not sent; select the owner account in the wallet and sign again.');
           status.textContent = 'Signed.';
           emit(this, 'allowit-signed', {signedPayload, hash: step.hash});
         } catch (error) {
           status.textContent = error instanceof Error ? error.message : String(error);
-          emit(this, 'allowit-error', failure(error, 'sign'));
+          emit(this, 'allowit-error', failure(error, 'wallet_signing_failed'));
         } finally {sign.disabled = false;}
       });
       this.replaceChildren(list, h('div', {class: 'actions'}, sign, cancel), status);
@@ -261,13 +326,14 @@ export function ownerAnswerElement() {
         try {
           const {connectWallet, signWalletMessage} = await import('./wallet.js');
           const address = await connectWallet(id);
-          if (address !== owner) throw Object.assign(new Error('The wallet account is not the owner of this policy. Nothing was signed.'), {code: 'mismatch'});
+          // The wallet names its own account: another account than the owner is proven here, before any signature.
+          if (address !== owner) throw refusal('wallet_wrong_account', 'The wallet account is not the owner of this policy, so the answer was not signed. Select the owner account in the wallet and sign again.');
           const signature = await signWalletMessage(message, address, id);
           status.textContent = 'Signed.';
           emit(this, 'allowit-signed', {signature, answer: fields.answer, snapshot: fields.snapshot});
         } catch (error) {
           status.textContent = error instanceof Error ? error.message : String(error);
-          emit(this, 'allowit-error', failure(error, 'sign'));
+          emit(this, 'allowit-error', failure(error, 'wallet_signing_failed'));
         } finally {sign.disabled = false;}
       });
       const cancel = button('Cancel', () => emit(this, 'allowit-cancel'));

@@ -54,7 +54,7 @@ export function checkStellarOwnerIntent(v) {
             throw new Error();
     }
     catch {
-        throw new Error('The owner, signer roles or exact native setup transaction changed. Nothing was signed.');
+        throw new Error('The owner, signer roles or exact native setup transaction changed. Prepare a new request in the CLI.');
     }
 }
 export function parseStellarOwnerIntent(fragment) {
@@ -67,7 +67,7 @@ export function checkStellarEngineIdentity(v, config) {
         throw new Error('The configured Stellar engine identity is unavailable.');
     const c = config;
     if (c.profile !== 'allowit-wallet-v1' || !Array.isArray(c.networks) || !c.networks.includes(v.network) || c.enginePublicKey !== v.engine)
-        throw new Error('The native setup engine differs from the configured Stellar service. Nothing was signed.');
+        throw new Error('The native setup engine differs from the configured Stellar service. Do not sign this setup; prepare a new request in the CLI.');
 }
 export function verifyStellarOwnerSignature(v, signed) {
     checkStellarOwnerIntent(v);
@@ -119,7 +119,7 @@ export async function verifyFreshStellarOwner(v, transport = stellarOwnerTranspo
     if (a.account_id !== v.owner || a.sequence !== (BigInt(v.sequence) - 1n).toString() || a.subentry_count !== 0
         || !t || t.low_threshold !== 0 || t.med_threshold !== 0 || t.high_threshold !== 0 || !Array.isArray(s) || s.length !== 1
         || s[0].key !== v.owner || s[0].type !== 'ed25519_public_key' || s[0].weight !== 1)
-        throw new Error('Current owner authority, account sequence or entries differ. Nothing was signed.');
+        throw new Error('Current owner authority, account sequence or entries differ from this setup. Do not sign it; prepare a new request in the CLI.');
 }
 const plain = (v) => v && typeof v === 'object' && !Array.isArray(v) ? v : null;
 /**

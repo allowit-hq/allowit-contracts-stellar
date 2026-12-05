@@ -3,11 +3,14 @@ import test from 'node:test';
 import {Account, Keypair, Networks, Operation, TransactionBuilder} from '@stellar/stellar-sdk/base';
 import plugin, {canonicalNetwork, strkey} from '../dist/plugin.js';
 import {formatUnits} from '../dist/elements/display.js';
-import {ownerStep, payloadHash, signInMessageFor, signedPayloadValid} from '../dist/elements/signing.js';
+import {ownerStep, payloadHash, signedPayloadValid} from '../dist/elements/signing.js';
 import {expiry} from '../dist/elements/base.js';
 
 test('plugin identity, networks and element tags follow the SDK contract', () => {
   assert.equal(plugin.id, 'stellar');
+  // The plugin states that its owner-sign element compares each transaction step with the owner's intent: the element's
+  // own tests hold that claim (owner-sign-element.test.mjs).
+  assert.equal(plugin.ownerSignComparesIntent, true);
   assert.deepEqual(plugin.networks.map(n => n.id), ['stellar:testnet', 'stellar:pubnet']);
   assert.equal(plugin.networks.find(n => n.id === plugin.test.network)?.testnet, true);
   assert.deepEqual(Object.keys(plugin.elements).sort(), ['address', 'amount', 'binding-review', 'explorer-link', 'owner-answer', 'owner-sign', 'receipt', 'wallet-sign-in']);
@@ -83,14 +86,6 @@ test('owner steps admit only the rail-neutral shape and sign only the reviewed h
   foreign.sign(stranger);
   assert.equal(await signedPayloadValid(foreign.toXDR(), 'stellar:testnet', step.hash, owner), false, 'another signer');
   assert.equal(ownerStep({...step, payload: '<xml/>'}), null);
-});
-
-test('sign-in signs only a CAIP-122 message for this site and account', () => {
-  const address = plugin.test.fixtures.address;
-  const message = `app.example wants you to sign in with your Stellar Testnet account:\n${address}\n\nSign in.`;
-  assert.equal(signInMessageFor(message, address, 'app.example'), true);
-  assert.equal(signInMessageFor(message, address, 'evil.example'), false);
-  assert.equal(signInMessageFor(message.replace(address, 'G' + 'A'.repeat(55)), address, 'app.example'), false);
 });
 
 test('expiry shows local time and the time left', () => {

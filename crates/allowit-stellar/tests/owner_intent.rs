@@ -1780,3 +1780,170 @@ fn the_owner_never_signs_the_creation_of_a_wallet_that_another_owner_controls() 
     let (packet, expected) = create_with(PolicyTier::Simple, |c| c.owner = account(9));
     assert_refused(&packet, &expected, "another owner");
 }
+
+/// One call of the owner on a contract wallet, authorized by the transaction source alone.
+fn wallet_call(function: &str, args: Vec<x::ScVal>, action: &str) -> OwnerTransaction {
+    let call = x::InvokeContractArgs {
+        contract_address: address(&Contract([9; 32]).to_string()).unwrap(),
+        function_name: symbol(function),
+        args: args.try_into().unwrap(),
+    };
+    let auth = x::SorobanAuthorizationEntry {
+        credentials: x::SorobanCredentials::SourceAccount,
+        root_invocation: x::SorobanAuthorizedInvocation {
+            function: x::SorobanAuthorizedFunction::ContractFn(call.clone()),
+            sub_invocations: x::VecM::default(),
+        },
+    };
+    base(x::HostFunction::InvokeContract(call), vec![auth], action)
+}
+fn pause_step(paused: bool) -> (OwnerTransaction, ExpectedOwnerIntent) {
+    (
+        wallet_call(
+            "set_pause",
+            vec![x::ScVal::Bool(paused), x::ScVal::U32(3)],
+            if paused { "pause" } else { "resume" },
+        ),
+        ExpectedOwnerIntent {
+            limits: limits(),
+            action: OwnerAction::SetPause {
+                wallet: Contract([9; 32]).to_string(),
+                paused,
+                version: 3,
+            },
+        },
+    )
+}
+fn recovery_step() -> (OwnerTransaction, ExpectedOwnerIntent) {
+    let token = sac_address("stellar:testnet", &x::Asset::Native).unwrap();
+    (
+        wallet_call(
+            "recover",
+            vec![
+                x::ScVal::Address(address(&token).unwrap()),
+                x::ScVal::Address(address(&owner()).unwrap()),
+                amount(500),
+            ],
+            "withdraw",
+        ),
+        ExpectedOwnerIntent {
+            limits: limits(),
+            action: OwnerAction::Recover {
+                wallet: Contract([9; 32]).to_string(),
+                token,
+                recipient: owner(),
+                amount: 500,
+            },
+        },
+    )
+}
+/// The owner signs a pause, a resume and a recovery of a contract wallet only as the exact call
+/// on the selected wallet: another wallet, function, flag, version, token, recipient or amount
+/// is refused, also when the packet's own authorization agrees with its changed call, and so
+/// is any other authorization scope.
+#[test]
+fn a_pause_and_a_recovery_sign_only_the_exact_call_on_the_selected_wallet() {
+    for (packet, expected) in [pause_step(true), pause_step(false), recovery_step()] {
+        let proof = validate_owner_transaction(&packet, &expected, NOW).unwrap();
+        assert_eq!(proof.transaction_hash(), packet.transaction_hash);
+        validate_retained_owner_transaction(&packet).unwrap();
+        let arguments = envelope(&packet);
+        let x::OperationBody::InvokeHostFunction(host) = &arguments.tx.operations[0].body else {
+            panic!()
+        };
+        let x::HostFunction::InvokeContract(call) = &host.host_function else {
+            panic!()
+        };
+        // The contract, the function, then each argument.
+        for field in 0..2 + call.args.len() {
+            let mut p = packet.clone();
+            modify_host(&mut p, |host| {
+                let x::HostFunction::InvokeContract(call) = &mut host.host_function else {
+                    panic!()
+                };
+                match field {
+                    0 => call.contract_address = address(&Contract([7; 32]).to_string()).unwrap(),
+                    1 => call.function_name = symbol("stop"),
+                    _ => {
+                        let mut args = call.args.to_vec();
+                        args[field - 2] = match &args[field - 2] {
+                            x::ScVal::Bool(paused) => x::ScVal::Bool(!paused),
+                            x::ScVal::U32(version) => x::ScVal::U32(version + 1),
+                            x::ScVal::I128(_) => amount(501),
+                            // The token, then the recipient.
+                            _ if field == 2 => {
+                                x::ScVal::Address(address(&Contract([8; 32]).to_string()).unwrap())
+                            }
+                            _ => x::ScVal::Address(address(&account(14)).unwrap()),
+                        };
+                        call.args = args.try_into().unwrap();
+                    }
+                }
+                let mut auth = host.auth.to_vec();
+                auth[0].root_invocation.function =
+                    x::SorobanAuthorizedFunction::ContractFn(call.clone());
+                host.auth = auth.try_into().unwrap();
+            });
+            assert_refused(&p, &expected, &format!("{} field {field}", packet.action));
+        }
+        for mode in 0..4 {
+            let mut p = packet.clone();
+            modify_host(&mut p, |host| {
+                let mut auth = host.auth.to_vec();
+                match mode {
+                    0 => auth.clear(),
+                    1 => auth.push(auth[0].clone()),
+                    2 => {
+                        let mut children = auth[0].root_invocation.sub_invocations.to_vec();
+                        children.push(auth[0].root_invocation.clone());
+                        auth[0].root_invocation.sub_invocations = children.try_into().unwrap();
+                    }
+                    _ => {
+                        auth[0].credentials =
+                            x::SorobanCredentials::Address(x::SorobanAddressCredentials {
+                                address: address(&owner()).unwrap(),
+                                nonce: 0,
+                                signature_expiration_ledger: 100,
+                                signature: x::ScVal::Void,
+                            })
+                    }
+                }
+                host.auth = auth.try_into().unwrap();
+            });
+            assert_refused(
+                &p,
+                &expected,
+                &format!("{} auth scope {mode}", packet.action),
+            );
+        }
+    }
+    // The caller's intent decides: the honest packet of one action is no packet of another.
+    let (pause, pausing) = pause_step(true);
+    let (resume, resuming) = pause_step(false);
+    let (recovery, recovering) = recovery_step();
+    assert_refused(&pause, &resuming, "a pause for a resume");
+    assert_refused(&resume, &pausing, "a resume for a pause");
+    assert_refused(&recovery, &pausing, "a recovery for a pause");
+    assert_refused(&pause, &recovering, "a pause for a recovery");
+    // A recovery to the wallet itself, of nothing, and a pause at no version are no intent.
+    for action in [
+        OwnerAction::Recover {
+            wallet: Contract([9; 32]).to_string(),
+            token: sac_address("stellar:testnet", &x::Asset::Native).unwrap(),
+            recipient: Contract([9; 32]).to_string(),
+            amount: 500,
+        },
+        OwnerAction::SetPause {
+            wallet: Contract([9; 32]).to_string(),
+            paused: true,
+            version: 0,
+        },
+    ] {
+        let expected = ExpectedOwnerIntent {
+            limits: limits(),
+            action,
+        };
+        assert_refused(&recovery, &expected, "an invalid intent");
+        assert_refused(&pause, &expected, "an invalid intent");
+    }
+}

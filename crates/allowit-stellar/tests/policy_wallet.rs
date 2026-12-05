@@ -1754,6 +1754,92 @@ fn custom_upload_checks_its_source_before_the_next_ledger() {
     }
 }
 
+/// A ledger that holds no account for `address`.
+struct NoAccount<'a> {
+    chain: &'a ModelChain,
+    address: String,
+}
+impl rpc::Rpc for NoAccount<'_> {
+    fn call(&self, method: &str, params: Value) -> Result<Value> {
+        if method == "getLedgerEntries"
+            && let Some([key]) = params["keys"].as_array().map(Vec::as_slice)
+            && let x::LedgerKey::Account(key) = de::<x::LedgerKey>(key.as_str().unwrap())
+        {
+            let x::PublicKey::PublicKeyTypeEd25519(key) = key.account_id.0;
+            if account_for_public_key(&key.0) == self.address {
+                return Ok(json!({"latestLedger": LEDGER, "entries": []}));
+            }
+        }
+        self.chain.call(method, params)
+    }
+}
+
+/// TASK-1249: the deployer reads the account that pays, in its role. The server's sending account
+/// pays an upload and a renewal of the wallet code: a missing one is the operator's to repair.
+/// The owner's account pays the creation of the wallet: a missing one is the owner's to fund.
+#[test]
+fn a_missing_account_of_a_deployment_has_the_message_of_its_role() {
+    let wasm = stand_in_wasm(PolicyTier::Custom);
+    let module = hash(&wasm);
+    let chain = ModelChain::new(BTreeMap::from([(module, PolicyTier::Custom)]));
+    let upload_on = |rpc: &dyn rpc::Rpc| {
+        Deployer {
+            rpc,
+            network: NETWORK,
+            now: NOW,
+            max_fee_stroops: MAX_FEE,
+        }
+        .upload_wasm(&sender(), &wasm)
+        .map(drop)
+    };
+    // The model holds both accounts: the upload is prepared.
+    upload_on(&chain).unwrap();
+    let no_sender = NoAccount {
+        chain: &chain,
+        address: sender(),
+    };
+    let upload = upload_on(&no_sender).unwrap_err();
+    assert_eq!(upload, rpc::SENDING_ACCOUNT_NOT_FOUND);
+    assert_eq!(
+        rpc::missing_account_code(&upload),
+        Some("service_not_configured")
+    );
+    let renewal = Deployer {
+        rpc: &no_sender,
+        network: NETWORK,
+        now: NOW,
+        max_fee_stroops: MAX_FEE,
+    }
+    .renew_code(&sender(), module, 1_000)
+    .map(drop)
+    .unwrap_err();
+    assert_eq!(renewal, rpc::SENDING_ACCOUNT_NOT_FOUND);
+    // The owner's account is the source of the creation.
+    let c = installation(PolicyTier::Custom, module, [9; 32]);
+    let config = PolicyConfig::for_policy(&c).unwrap();
+    let no_owner = NoAccount {
+        chain: &chain,
+        address: c.owner.clone(),
+    };
+    let creation = Deployer {
+        rpc: &no_owner,
+        network: NETWORK,
+        now: NOW,
+        max_fee_stroops: MAX_FEE,
+    }
+    .deploy_and_fund(&deployer(), &config, &wasm, [9; 32], &[(xlm(), FUNDING)])
+    .map(drop)
+    .unwrap_err();
+    assert_eq!(creation, rpc::OWNER_ACCOUNT_NOT_FOUND);
+    assert_eq!(
+        rpc::missing_account_code(&creation),
+        Some("owner_account_unfunded")
+    );
+    // The two roles keep their own next steps.
+    assert!(upload.contains("The operator of the server funds that account"));
+    assert!(creation.contains("Send XLM to that address"));
+}
+
 /// The installation of a tier's wallet, before its creation.
 fn installation(tier: PolicyTier, module: [u8; 32], salt: [u8; 32]) -> WalletConfig {
     let owner = account_for_seed(&OWNER);
