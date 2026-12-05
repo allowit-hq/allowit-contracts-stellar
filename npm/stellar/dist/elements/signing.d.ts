@@ -1,3 +1,4 @@
+import type { OwnerStep } from '@allowit/core';
 import { type Data } from './base.js';
 import { StepRefusal } from '../refusal.js';
 export { StepRefusal };
@@ -13,14 +14,8 @@ type Fallback = 'wallet_unavailable' | 'wallet_signing_failed';
  * code, also when its own `code` has the spelling of a catalogue code.
  */
 export declare const failure: (error: unknown, fallback: Fallback) => Failure;
-/** The owner step that the server prepared. `payload` is a base64 transaction envelope; `hash` is its transaction hash. */
-export interface OwnerStep {
-    action: string;
-    payload: string;
-    hash: string;
-    expiresAt: number;
-    explorer?: string | null;
-}
+/** The owner step that the server prepared: Core's type. `payload` is a base64 transaction envelope; `hash` is its transaction hash. */
+export type { OwnerStep };
 export declare function ownerStep(value: unknown): OwnerStep | null;
 /** The transaction hash of `payload` on `network`. The owner signs nothing whose hash differs from the reviewed step. */
 export declare function payloadHash(payload: string, network: string): Promise<string>;
@@ -40,6 +35,15 @@ export type SignedPayloadProblem = 'unreadable' | 'other_transaction' | 'no_owne
 export declare function signedPayloadProblem(signed: string, network: string, hash: string, owner: string): Promise<SignedPayloadProblem | null>;
 /** CAIP-122 sign-in text: the first line names this site, the second line is the signing account. */
 export declare function signInMessageFor(message: string, address: string, host: string): boolean;
+/**
+ * The check that every transaction step passes before the wallet opens: the step is the owner's request. The host
+ * says what the owner asked for in `data.intent` (Core's `OwnerIntent`), from the owner's own input on its page; a step
+ * without one is not signed. A wallet account's setup is compared here, with the setup builder of this package. Every
+ * other step goes to the verifier with the page's own reads of the public ledger history. Resolves with the owner's
+ * account, which signs. Rejects with a text that says what the step does and the code `owner_step_differs`, or
+ * `network_unavailable` when the network could not be read.
+ */
+export declare function ownerStepCheck(network: string, step: OwnerStep, data: Data, send?: typeof fetch): Promise<string>;
 export declare function walletSignInElement(): {
     new (): {
         render(): void;

@@ -81,7 +81,9 @@ export declare function nativeSetupTransaction(terms: NativeSetupTerms): Transac
  * setup only when the setup builder makes exactly them from what was read: the same operations in the same encoding,
  * the same fee, sequence, memo and time bound, and nothing else. So a transaction that lacks an operation, adds
  * another, names another signer weight, threshold, source, destination, asset or balance, bids another fee or
- * carries another condition or extension is no setup.
+ * carries another condition or extension is no setup. `recorded` reads a setup that the ledger holds: another host of
+ * the rail builds the same setup with the fee that its owner chose, so the builder then takes the fee of the bytes,
+ * the same for each operation and no less than the network's base fee.
  */
 export interface NativeSetupFacts {
     owner: string;
@@ -95,7 +97,9 @@ export interface NativeSetupFacts {
     /** The owner's funding for the agent's payments, in base units of `asset`. */
     funding: bigint;
 }
-export declare function nativeSetupOf(payload: string, network: string): NativeSetupFacts | null;
+export declare function nativeSetupOf(payload: string, network: string, recorded?: boolean): NativeSetupFacts | null;
+/** The time bound of a transaction of this network, a Unix time: the ledger applies its bytes until then. Null without one. */
+export declare function validUntilOf(payload: string, network: string): number | null;
 /**
  * What an account can send now of XLM, in stroops: its XLM above its own reserve and what it offers for sale. Null
  * when the account record lacks a field that the reserve and the liabilities need: a partial record could refuse an
@@ -145,11 +149,24 @@ export interface PreparedNativeSetup {
  */
 export declare function prepareNativeSetup({ network, owner, agent, server, amount, asset, fetch: send }: NativeSetupInput): Promise<PreparedNativeSetup>;
 /**
+ * What differs between the setup that `payload` is and the wallet account that the owner asked for: a text for the
+ * owner, or null when the setup is the owner's request. `payload` is a setup of this network; a caller checks that
+ * first. The owner's account pays the setup, the agent's key becomes the wallet's agent signer, and the wallet holds
+ * `asset` and starts with `amount` of it for the agent's payments.
+ */
+export declare function nativeSetupDifference(setup: NativeSetupFacts, asked: {
+    owner: string;
+    agent: string | undefined;
+    amount?: string | undefined;
+    asset?: NativeWalletAsset | null | undefined;
+}): string | null;
+/**
  * What signed setup bytes are: their hash, their roles, the asset of their wallet, the amount of that asset that they
  * fund it with, as decimal text, and their own time bound. Null for bytes that are no setup of this network. The
- * signed bytes decide; saved metadata is unsigned.
+ * signed bytes decide; saved metadata is unsigned. `recorded` reads a setup of the ledger history with the fee that it
+ * paid (`nativeSetupOf`).
  */
-export declare function signedNativeSetupOf(signedPayload: string, network: string): {
+export declare function signedNativeSetupOf(signedPayload: string, network: string, recorded?: boolean): {
     hash: string;
     owner: string;
     wallet: string;
