@@ -97,7 +97,7 @@ export async function chainFacts(network, intent, send = fetch) {
     return { owner, wallet, roles };
 }
 const inputLimit = 512 * 1024;
-const verifierHash = '4defe5817cee42fbd4c802386335bba493a94d29b7b7e455d4b0f9a2787c959f';
+const verifierHash = '212a4921d76945601cb729b3fdaaf4a35045528c59abc01d09967fbd140e4bc7';
 let verifier;
 async function loadVerifier() {
     const response = await fetch(new URL('./owner-verifier.wasm', import.meta.url));
