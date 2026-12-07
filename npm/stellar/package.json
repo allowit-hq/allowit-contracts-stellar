@@ -27,7 +27,7 @@
   },
   "scripts": {
     "build:browser": "tsc -p tsconfig.json",
-    "build:owner-verifier": "sh ../../scripts/build-browser-owner-verifier.sh",
+    "build:owner-verifier": "sh ../../scripts/build-browser-owner-verifier-image.sh",
     "test:browser": "node --test --experimental-test-module-mocks tests/*.test.mjs"
   },
   "devDependencies": {
