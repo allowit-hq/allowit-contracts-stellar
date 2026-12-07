@@ -453,7 +453,11 @@ pub fn observe_vault(
     let (decimals, _) = vault_read(rpc, network, &asset, "decimals", vec![])?;
     let asset_decimals = match decimals {
         ScVal::U32(d) if d <= 18 => d,
-        _ => return Err(format!("The asset {asset} of the vault {vault} names no decimals")),
+        _ => {
+            return Err(format!(
+                "The asset {asset} of the vault {vault} names no decimals"
+            ));
+        }
     };
     let one = 10i128.pow(share_decimals);
     let shares = shares.unwrap_or(one);
@@ -499,6 +503,11 @@ pub fn observe_vault(
                 vec![ScVal::Address(native::address(holder)?)],
             )?;
             let held = native::rpc::wide(&balance)?;
+            if held < 0 {
+                return Err(format!(
+                    "The vault {vault} names a negative balance of {holder}"
+                ));
+            }
             let worth = if held > 0 { value(held)?.0 } else { 0 };
             Some((held, worth))
         }
@@ -1145,6 +1154,12 @@ mod tests {
         let mut rpc = VaultRpc::new(SCALE);
         rpc.restore = true;
         assert!(observe_vault(&rpc, NETWORK, &vault_id(), None, None, None, None).is_err());
+        // A negative balance of the holder.
+        let mut rpc = VaultRpc::new(SCALE);
+        rpc.held = -1;
+        let holder = stellar_strkey::ed25519::PublicKey([3; 32]).to_string();
+        let negative = observe_vault(&rpc, NETWORK, &vault_id(), None, None, None, Some(&holder));
+        assert!(negative.unwrap_err().contains("negative balance"));
         // No shares to value.
         let rpc = VaultRpc::new(SCALE);
         assert!(observe_vault(&rpc, NETWORK, &vault_id(), None, Some(0), None, None).is_err());
