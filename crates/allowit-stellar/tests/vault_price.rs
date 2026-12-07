@@ -114,9 +114,9 @@ fn the_price_of_a_vault_share_and_a_holders_position_come_from_the_vault_itself(
     let asset = allowit_stellar::sac_address(NETWORK, &stellar_xdr::Asset::Native).unwrap();
     let vault = stellar_strkey::Contract([9; 32]).to_string();
     let holder = stellar_strkey::ed25519::PublicKey([3; 32]).to_string();
-    // Each read checks the network first: query_asset, decimals, preview_redeem, balance and
-    // the holder's preview_redeem, then the ledger time.
-    let (endpoint, asked, task) = fixture(asset.clone(), 11);
+    // Each read checks the network first: query_asset, the share decimals, the asset's
+    // decimals, preview_redeem, balance and the holder's preview_redeem, then the ledger time.
+    let (endpoint, asked, task) = fixture(asset.clone(), 13);
     let seen = price::price(
         &json!({"network": NETWORK, "from": vault, "to": "native", "holder": holder}),
         &json!({"network": NETWORK, "rpc": endpoint}),
@@ -124,7 +124,11 @@ fn the_price_of_a_vault_share_and_a_holders_position_come_from_the_vault_itself(
     .unwrap();
     task.join().unwrap();
     assert_eq!(seen["price"], "9400000");
-    assert_eq!(seen["depth"], "10000000");
+    // Core's common form: the simulations are not of one ledger, so no redeem is stated as
+    // executable and the depth is zero.
+    assert_eq!(seen["depth"], "0");
+    assert_eq!(seen["vault"]["executable"], false);
+    assert_eq!(seen["vault"]["assetDecimals"], 7);
     assert_eq!(seen["observedAt"], 1_795_003_303u64);
     assert_eq!(seen["vault"]["asset"], asset);
     assert_eq!(seen["vault"]["assetCode"], "XLM");
@@ -134,6 +138,7 @@ fn the_price_of_a_vault_share_and_a_holders_position_come_from_the_vault_itself(
         asked.lock().unwrap().as_slice(),
         [
             "query_asset",
+            "decimals",
             "decimals",
             "preview_redeem",
             "balance",
