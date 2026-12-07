@@ -22,6 +22,7 @@
 //! Stellar RPC. The price is then what one share pays in the vault's asset.
 use super::{token_contract, tokens_for};
 use crate as native;
+use allowit_core::vendor::price::{PriceObservation, VaultObservation, share_price};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -131,15 +132,20 @@ pub struct Observation {
     pub vault: Option<VaultFacts>,
 }
 
-/// What a vault observation adds: the vault's asset, its share decimals, the share units that
-/// the price is for, and the position of a holder when the host asks for one.
+/// What a vault observation adds: the vault's asset and its decimals, the share decimals, the
+/// share units that the price is for, the ledger of the redeem's read, and the position of a
+/// holder when the host asks for one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VaultFacts {
     /// The contract id of the vault's asset.
     pub asset: String,
     /// The asset's code when this rail lists it, such as `XLM`.
     pub asset_code: Option<String>,
+    /// The asset contract's own decimals.
+    pub asset_decimals: u32,
     pub share_decimals: u32,
+    /// The ledger of the read of `preview_redeem(shares)`.
+    pub ledger: u32,
     /// The share units that `price` and `paid` are for.
     pub shares: i128,
     /// What redeeming `shares` pays now, in asset base units.
@@ -149,29 +155,44 @@ pub struct VaultFacts {
 }
 
 impl Observation {
-    pub fn to_json(&self) -> Value {
-        let mut out = json!({
-            "price": self.price.to_string(),
-            "depth": self.depth.to_string(),
-            "tradeAverage": self.trade_average.to_string(),
-            "trades": self.trades,
-            "observedAt": self.observed_at,
-            "source": self.source,
+    /// The observation in Core's common form (`vendor::price::PriceObservation`), which is all
+    /// that a host reads. A vault's reads are simulations, each at the newest ledger of its own
+    /// call, so the rail cannot state that the vault can redeem the quoted shares in one ledger:
+    /// `executable` is false and `depth` is zero, as Core asks of a rail that cannot read it. The
+    /// rail binds no vault code.
+    pub fn common(&self) -> PriceObservation {
+        let vault = self.vault.as_ref().map(|v| VaultObservation {
+            asset: v.asset.clone(),
+            asset_code: v.asset_code.clone(),
+            // Both are 18 or less: the reads refuse more.
+            asset_decimals: v.asset_decimals as u8,
+            share_decimals: v.share_decimals as u8,
+            shares: v.shares,
+            paid: v.paid,
+            executable: false,
+            ledger: v.ledger.into(),
+            code: None,
+            reserves: None,
+            share_supply: None,
+            held: v.held.map(|(held, _)| held),
+            held_value: v.held.map(|(_, value)| value),
         });
-        if let Some(v) = &self.vault {
-            out["vault"] = json!({
-                "asset": v.asset,
-                "assetCode": v.asset_code,
-                "shareDecimals": v.share_decimals,
-                "shares": v.shares.to_string(),
-                "paid": v.paid.to_string(),
-            });
-            if let Some((held, value)) = v.held {
-                out["vault"]["held"] = held.to_string().into();
-                out["vault"]["heldValue"] = value.to_string().into();
-            }
+        PriceObservation {
+            price: self.price,
+            depth: if vault.is_some() { 0 } else { self.depth },
+            trade_average: self.trade_average,
+            trades: self.trades,
+            observed_at: self.observed_at,
+            source: self.source.clone(),
+            vault,
         }
-        out
+    }
+
+    /// The common form as the value that the `price` function answers.
+    pub fn to_json(&self) -> Value {
+        self.common()
+            .to_value()
+            .expect("an observation of integers and text encodes")
     }
 }
 
@@ -429,6 +450,15 @@ pub fn observe_vault(
         ScVal::U32(d) if d <= 18 => d,
         _ => return Err(format!("The vault {vault} names no share decimals")),
     };
+    let (decimals, _) = vault_read(rpc, network, &asset, "decimals", vec![])?;
+    let asset_decimals = match decimals {
+        ScVal::U32(d) if d <= 18 => d,
+        _ => {
+            return Err(format!(
+                "The asset {asset} of the vault {vault} names no decimals"
+            ));
+        }
+    };
     let one = 10i128.pow(share_decimals);
     let shares = shares.unwrap_or(one);
     if shares <= 0 {
@@ -449,9 +479,9 @@ pub fn observe_vault(
         Ok((paid, ledger))
     };
     let (paid, ledger) = value(shares)?;
-    // What one share pays, in display units: the asset has seven decimals, as every Stellar asset
-    // contract does, and a share has the vault's decimals.
-    let price = scaled(paid, one, shares)?;
+    // What one share pays, in display units of the asset, with each side's own decimals.
+    let price = share_price(paid, shares, asset_decimals as u8, share_decimals as u8)
+        .ok_or("The price observation overflows")?;
     let inside = match band {
         Some((expected, slip)) => {
             let slip = i128::from(slip.min(10_000));
@@ -473,6 +503,11 @@ pub fn observe_vault(
                 vec![ScVal::Address(native::address(holder)?)],
             )?;
             let held = native::rpc::wide(&balance)?;
+            if held < 0 {
+                return Err(format!(
+                    "The vault {vault} names a negative balance of {holder}"
+                ));
+            }
             let worth = if held > 0 { value(held)?.0 } else { 0 };
             Some((held, worth))
         }
@@ -496,7 +531,9 @@ pub fn observe_vault(
         vault: Some(VaultFacts {
             asset,
             asset_code,
+            asset_decimals,
             share_decimals,
+            ledger,
             shares,
             paid,
             held,
@@ -1043,9 +1080,18 @@ mod tests {
             (v.asset, v.asset_code.as_deref()),
             (rpc.asset.clone(), Some("XLM"))
         );
+        // The answer is Core's common form. The reads are simulations at the newest ledger of
+        // each call, so the rail states no redeem that it can execute, and no depth.
         let out = seen.to_json();
+        let common = PriceObservation::from_value(&out).unwrap();
+        assert_eq!(common, seen.common());
         assert_eq!(out["price"], "9400000");
+        assert_eq!(out["depth"], "0");
         assert_eq!(out["vault"]["assetCode"], "XLM");
+        assert_eq!(out["vault"]["assetDecimals"], 7);
+        assert_eq!(out["vault"]["ledger"], 100);
+        assert_eq!(out["vault"]["executable"], false);
+        assert!(out["vault"].get("code").is_none());
         assert!(out["vault"].get("held").is_none());
         assert!(is_vault(NETWORK, &vault_id()));
         assert!(!is_vault(NETWORK, &rpc.asset));
@@ -1078,6 +1124,7 @@ mod tests {
             [
                 "query_asset",
                 "decimals",
+                "decimals",
                 "preview_redeem",
                 "balance",
                 "preview_redeem"
@@ -1107,6 +1154,12 @@ mod tests {
         let mut rpc = VaultRpc::new(SCALE);
         rpc.restore = true;
         assert!(observe_vault(&rpc, NETWORK, &vault_id(), None, None, None, None).is_err());
+        // A negative balance of the holder.
+        let mut rpc = VaultRpc::new(SCALE);
+        rpc.held = -1;
+        let holder = stellar_strkey::ed25519::PublicKey([3; 32]).to_string();
+        let negative = observe_vault(&rpc, NETWORK, &vault_id(), None, None, None, Some(&holder));
+        assert!(negative.unwrap_err().contains("negative balance"));
         // No shares to value.
         let rpc = VaultRpc::new(SCALE);
         assert!(observe_vault(&rpc, NETWORK, &vault_id(), None, Some(0), None, None).is_err());
