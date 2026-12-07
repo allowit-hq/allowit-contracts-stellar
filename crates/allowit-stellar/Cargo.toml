@@ -17,7 +17,7 @@ browser-owner-verifier = []
 e2e = []
 
 [dependencies]
-allowit-core = { git = "https://github.com/allowit-hq/allowit-core.git", rev = "7a123caa29149928d8aa2cad23608629692c7a4b", version = "0.22", default-features = false, features = ["std", "client", "policy-source"] }
+allowit-core = { git = "https://github.com/allowit-hq/allowit-core.git", rev = "93933d94e58cdd7bc75db6d23d26da6ec4ac97df", version = "0.22", default-features = false, features = ["std", "client", "policy-source"] }
 base64 = "0.22"
 ed25519-dalek = "2.2"
 serde = { version = "1", features = ["derive"] }
@@ -31,7 +31,7 @@ time = { version = "0.3.55", features = ["parsing", "formatting"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 getrandom = "0.2"
-allowit-core = { git = "https://github.com/allowit-hq/allowit-core.git", rev = "7a123caa29149928d8aa2cad23608629692c7a4b", version = "0.22", default-features = false, features = ["vendor"] }
+allowit-core = { git = "https://github.com/allowit-hq/allowit-core.git", rev = "93933d94e58cdd7bc75db6d23d26da6ec4ac97df", version = "0.22", default-features = false, features = ["vendor"] }
 
 [dev-dependencies]
 tempfile = "3.27"

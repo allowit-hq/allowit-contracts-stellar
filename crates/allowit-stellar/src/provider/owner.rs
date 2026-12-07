@@ -168,6 +168,42 @@ fn deploy_native(
         &request,
     )?)
 }
+/// What the owner confirms before this rail signs `step` on `network`. A Native wallet is the
+/// agent's own account: its setup, alone or within a Native deployment, creates the account from
+/// the owner's account and funds it with the amount on top of the network's reserve and a fee
+/// float. A refill is a transfer from the owner to the wallet, and its question states every
+/// amount that the refill reads: a positive decimal of at most seven places. The refill reads
+/// "5." as 5, and the question shows it as "5". Any other text is not shown, and the refill
+/// refuses it before anything is signed, so the question and the refill agree. The amount of a
+/// setup is the text that the owner typed; the step itself refuses an amount that it cannot read
+/// before anything is signed.
+fn question(network: &str, step: owner::Question<'_>) -> Option<String> {
+    let funding = |amount: Option<&str>| match amount {
+        Some(amount) => {
+            format!("{amount} of the wallet's asset plus the network's reserve and a fee float")
+        }
+        None => "the network's reserve and a fee float".into(),
+    };
+    match step {
+        owner::Question::Setup { amount } => Some(format!(
+            "Create this agent's wallet account on {network} from the owner's account, fund it with {}, and set its signers",
+            funding(amount)
+        )),
+        owner::Question::NativeDeploy { amount } => Some(format!(
+            "Create this agent's wallet account on {network} from the owner's account, fund it with {}, set its signers, and bind this exact policy to it",
+            funding(amount)
+        )),
+        owner::Question::Fund { amount } => Some(match workflow::amount_units(amount) {
+            // The refill reads "5." as 5: the question shows the number without the point.
+            Ok(_) => format!(
+                "Transfer {} of the wallet's asset from the owner to the selected wallet",
+                amount.strip_suffix('.').unwrap_or(amount)
+            ),
+            Err(_) => "Transfer this amount from the owner to the selected wallet".into(),
+        }),
+        _ => None,
+    }
+}
 /// A Native wallet's asset in Core's terms: an issued asset by its code and issuer, and XLM for
 /// a wallet that holds the network's own asset. The asset lookup answers with it, and the setup
 /// compares it with the asset that the owner confirmed.
@@ -300,6 +336,9 @@ pub(crate) fn set_up(
     Ok(configured)
 }
 impl OwnerProvider for Owner {
+    fn question(&self, network: &str, step: owner::Question<'_>) -> Option<String> {
+        question(network, step)
+    }
     fn deploy(&self, cx: &Context<'_>, r: owner::Deploy<'_>) -> Result<serde_json::Value> {
         let policy: GeneratedPolicy = decode(r.draft)?;
         if policy.runtime.wallet.kind == "owner-wallet" {
@@ -988,6 +1027,86 @@ mod storage_boundary_tests {
             "Expected canonical Stellar G account"
         );
     }
+    /// The owner confirms what each step of this rail does on the ledger: the account that a
+    /// setup creates and what it funds it with, and a refill's transfer.
+    #[test]
+    fn the_rail_states_what_the_owner_confirms_before_it_signs() {
+        use allowit_core::vendor::owner::Question;
+        let asked = |step| OwnerProvider::question(&Owner, "net:test", step).unwrap();
+        assert_eq!(
+            asked(Question::Setup { amount: Some("20") }),
+            "Create this agent's wallet account on net:test from the owner's account, fund it with 20 of the wallet's asset plus the network's reserve and a fee float, and set its signers"
+        );
+        assert_eq!(
+            asked(Question::Setup { amount: None }),
+            "Create this agent's wallet account on net:test from the owner's account, fund it with the network's reserve and a fee float, and set its signers"
+        );
+        assert_eq!(
+            asked(Question::NativeDeploy { amount: Some("20") }),
+            "Create this agent's wallet account on net:test from the owner's account, fund it with 20 of the wallet's asset plus the network's reserve and a fee float, set its signers, and bind this exact policy to it"
+        );
+        assert_eq!(
+            asked(Question::NativeDeploy { amount: None }),
+            "Create this agent's wallet account on net:test from the owner's account, fund it with the network's reserve and a fee float, set its signers, and bind this exact policy to it"
+        );
+        // A refill states its amount, so two amounts read differently.
+        assert_eq!(
+            asked(Question::Fund { amount: "2.5" }),
+            "Transfer 2.5 of the wallet's asset from the owner to the selected wallet"
+        );
+        assert_eq!(
+            asked(Question::Fund { amount: "25" }),
+            "Transfer 25 of the wallet's asset from the owner to the selected wallet"
+        );
+        assert_eq!(
+            asked(Question::Fund {
+                amount: "0.0000001"
+            }),
+            "Transfer 0.0000001 of the wallet's asset from the owner to the selected wallet"
+        );
+        // The refill reads "5." as 5, and the question says 5.
+        assert_eq!(
+            asked(Question::Fund { amount: "5." }),
+            "Transfer 5 of the wallet's asset from the owner to the selected wallet"
+        );
+        // The question shows an amount exactly when the refill reads it.
+        for amount in [
+            "2.5",
+            "25",
+            "5.",
+            "0.0000001",
+            "007.5",
+            "",
+            ".",
+            "0",
+            "-1",
+            "1.2.3",
+        ] {
+            assert_eq!(
+                asked(Question::Fund { amount }).contains("this amount"),
+                workflow::amount_units(amount).is_err(),
+                "{amount}"
+            );
+        }
+        // A text that the refill does not read as a positive amount is not shown.
+        for unread in [
+            "",
+            ".",
+            "0",
+            "-1",
+            "2,5",
+            "1.2.3",
+            "0.00000001",
+            "20\u{1b}[2K",
+            "five",
+        ] {
+            assert_eq!(
+                asked(Question::Fund { amount: unread }),
+                "Transfer this amount from the owner to the selected wallet"
+            );
+        }
+    }
+
     #[test]
     fn the_native_setup_bids_what_the_fee_limit_allows_within_its_bounds() {
         let operations = crate::owner::SETUP_OPERATIONS;
