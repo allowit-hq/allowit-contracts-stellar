@@ -28,6 +28,6 @@ scope = "soroban module"
 
 [package.metadata.allowit-core-source]
 repository = "https://github.com/allowit-hq/allowit-core"
-revision = "23b930cda70a493c6bc5179cb7eaf212eab67374"
+revision = "4906646e72efe46b4b75b13df0574f98f3ac80ba"
 path = "crates/allowit-core/src/portable/core.rs"
 resource = "allowit_core::SOURCE_CORE_RS"
