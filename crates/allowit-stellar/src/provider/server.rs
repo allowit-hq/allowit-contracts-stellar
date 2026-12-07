@@ -277,6 +277,8 @@ fn settlement_of(
         counted_gas: contract.then_some(if executed { info.fee.charged_units } else { 0 }),
         next_nonce,
         gas_carry,
+        // The rail states no fee that its host bore beside `fee_units`.
+        host_fee_units: None,
     })
 }
 /// The expense of `action` with the worst-case `conversion` that the vault valued: see

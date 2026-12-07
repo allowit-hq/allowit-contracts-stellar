@@ -525,9 +525,13 @@ impl SettlementProvider for Service {
         network: &str,
         endpoint: &str,
         request: &Value,
+        _authorization: &Authorization,
         transaction: &[u8; 32],
+        _signature: &[u8],
     ) -> HostResult<Settled> {
         let rpc = rpc::HttpRpc::new(endpoint).map_err(rail)?;
+        // The ledger names a transaction by its hash, and the request holds everything else
+        // that the read needs: the host's kept authorization and signature are not read.
         // The request names the payer of the reply; the ledger decides the outcome.
         let read = structure(network, "", request).ok();
         let authorization = read
