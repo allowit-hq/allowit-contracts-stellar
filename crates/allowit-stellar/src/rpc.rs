@@ -1122,11 +1122,15 @@ pub fn operation_lapsed(rpc: &dyn Rpc, p: &PreparedOperation) -> Result<bool> {
         return Ok(false);
     }
     let reply = rpc.call("getTransaction", json!({"hash":hex(&p.transaction_hash)}))?;
-    let number = |key: &str| {
-        reply[key]
-            .as_u64()
-            .or_else(|| reply[key].as_str()?.parse().ok())
-    };
+    operation_lapsed_from(rpc, p, &reply)
+}
+
+fn ledger_number(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+}
+
+fn operation_lapsed_from(rpc: &dyn Rpc, p: &PreparedOperation, reply: &Value) -> Result<bool> {
+    let number = |key: &str| ledger_number(&reply[key]);
     let closed = number("latestLedgerCloseTime");
     if reply["status"].as_str() == Some("SUCCESS") || !closed.is_some_and(|t| t >= p.expires_at) {
         return Ok(false);
@@ -1139,6 +1143,84 @@ pub fn operation_lapsed(rpc: &dyn Rpc, p: &PreparedOperation) -> Result<bool> {
         }
         _ => Ok(false),
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn expiry_ledger(reply: &Value, expires_at: u64) -> Option<u64> {
+    if !matches!(reply["status"].as_str(), Some("NOT_FOUND" | "FAILED"))
+        || ledger_number(&reply["latestLedgerCloseTime"])? < expires_at
+    {
+        return None;
+    }
+    ledger_number(&reply["latestLedger"]).filter(|height| *height > 0)
+}
+
+/// A policy-wallet reservation also needs evidence that the exact temporary replay entry
+/// is absent. The event scan is still required because a consumed replay entry can expire.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn reservation_lapsed(
+    rpc: &dyn Rpc,
+    prepared: &PreparedOperation,
+    signed: Option<&SignedOperation>,
+) -> Result<bool> {
+    let network = &prepared.config.network;
+    if rpc.call("getNetwork", json!({}))?["passphrase"].as_str() != Some(passphrase(network)?) {
+        return Ok(false);
+    }
+    let lookup = |hash: &[u8; 32]| rpc.call("getTransaction", json!({"hash": hex(hash)}));
+    let original = lookup(&prepared.transaction_hash)?;
+    let Some(mut closed) = expiry_ledger(&original, prepared.expires_at) else {
+        return Ok(false);
+    };
+    if let Some(signed) = signed
+        && signed.transaction_hash != prepared.transaction_hash
+    {
+        let sealed = lookup(&signed.transaction_hash)?;
+        let Some(sealed_closed) = expiry_ledger(&sealed, signed.prepared.expires_at) else {
+            return Ok(false);
+        };
+        closed = closed.max(sealed_closed);
+    }
+    if !operation_lapsed_from(rpc, prepared, &original)? {
+        return Ok(false);
+    }
+    let key = replay_key(prepared)?;
+    let Ok(reply) = rpc.call("getLedgerEntries", json!({"keys": [key]})) else {
+        return Ok(false);
+    };
+    Ok(
+        ledger_number(&reply["latestLedger"]).is_some_and(|height| height >= closed)
+            && reply["entries"].as_array().is_some_and(Vec::is_empty),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn replay_key(prepared: &PreparedOperation) -> Result<String> {
+    use stellar_xdr::{LedgerKeyContractData, ScNonceKey, SorobanCredentials};
+
+    let invalid = "The retained preparation has no policy wallet replay key";
+    let TransactionEnvelope::Tx(envelope) = read(&prepared.transaction_xdr)? else {
+        return Err(invalid.into());
+    };
+    let [operation] = envelope.tx.operations.as_slice() else {
+        return Err(invalid.into());
+    };
+    let OperationBody::InvokeHostFunction(invoke) = &operation.body else {
+        return Err(invalid.into());
+    };
+    let [authorization] = invoke.auth.as_slice() else {
+        return Err(invalid.into());
+    };
+    let SorobanCredentials::Address(credentials) = &authorization.credentials else {
+        return Err(invalid.into());
+    };
+    xdr(&LedgerKey::ContractData(LedgerKeyContractData {
+        contract: credentials.address.clone(),
+        key: ScVal::LedgerKeyNonce(ScNonceKey {
+            nonce: credentials.nonce,
+        }),
+        durability: ContractDataDurability::Temporary,
+    }))
 }
 /// The most pages of events that one lapse read follows. An RPC scans a bounded range of ledgers
 /// for each page (Stellar RPC: 10,000), and its history holds about 120,960 (seven days).
@@ -2360,6 +2442,10 @@ mod transport_tests {
     /// A loopback RPC that answers one call with a result of `sequence` and `padding` bytes of
     /// ledger metadata, as `getLatestLedger` does.
     fn serve_ledger(padding: usize) -> (String, thread::JoinHandle<()>) {
+        serve_one(json!({"sequence":5_684_062,"metadataXdr":"A".repeat(padding)}))
+    }
+
+    fn serve_one(result: Value) -> (String, thread::JoinHandle<()>) {
         use std::io::Write;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -2380,9 +2466,7 @@ mod transport_tests {
             let mut body = vec![0; length];
             stream.read_exact(&mut body).unwrap();
             let id = serde_json::from_slice::<Value>(&body).unwrap()["id"].clone();
-            let reply = json!({"jsonrpc":"2.0","id":id,
-                "result":{"sequence":5_684_062,"metadataXdr":"A".repeat(padding)}})
-            .to_string();
+            let reply = json!({"jsonrpc":"2.0","id":id,"result":result}).to_string();
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
@@ -2390,6 +2474,24 @@ mod transport_tests {
             );
         });
         (url, server)
+    }
+
+    #[test]
+    #[cfg_attr(not(feature = "e2e"), ignore = "end-to-end: run with --features e2e")]
+    fn a_connected_transport_only_caches_network_identity_replies() {
+        let network = json!({"passphrase": passphrase("stellar:testnet").unwrap()});
+        let (url, server) = serve_one(network.clone());
+        let transport = crate::provider::server_owner::connect(&url).unwrap();
+        assert_eq!(transport.call("getNetwork", json!({})).unwrap(), network);
+        server.join().unwrap();
+        assert_eq!(transport.call("getNetwork", json!({})).unwrap(), network);
+        assert!(transport.call("getLatestLedger", json!({})).is_err());
+
+        let (url, server) = serve_one(json!({}));
+        let transport = crate::provider::server_owner::connect(&url).unwrap();
+        assert_eq!(transport.call("getNetwork", json!({})).unwrap(), json!({}));
+        server.join().unwrap();
+        assert!(transport.call("getNetwork", json!({})).is_err());
     }
 
     #[test]

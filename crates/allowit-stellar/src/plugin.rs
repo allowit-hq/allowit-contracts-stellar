@@ -22,7 +22,7 @@ use crate::provider::{self, execution, server, server_owner};
 use allowit_core::vendor::kinds::WalletKind;
 use allowit_core::vendor::plugin::{
     Deadlines, ExecutionProvider, Feature, Fixtures, LinkKind, LiveConfig, OwnerRuntime, OwnerStep,
-    ProfileInfo, RailPlugin, ServerHooks, StoreOpener, TestSupport,
+    PaymentRules, ProfileInfo, RailPlugin, ServerHooks, StoreOpener, TestSupport,
 };
 use serde_json::{Value, value::RawValue};
 use std::{sync::Arc, time::Duration};
@@ -437,6 +437,25 @@ impl ServerHooks for Hooks {
     }
     fn profiles(&self) -> &'static [ProfileInfo] {
         PROFILES
+    }
+    fn payment_rules(&self, network: &str, custody: Custody) -> Result<PaymentRules> {
+        self::network(network)?;
+        if custody == Custody::Retired {
+            return Err(Error::unsupported(
+                "A retired wallet has no active payment workflow",
+            ));
+        }
+        Ok(PaymentRules {
+            legacy_signed_envelope: custody == Custody::Policy,
+            early_receipt_recovery: false,
+            reserve_direct_owner_payments: false,
+            server_pays_direct_fee: false,
+            host_admission_snapshot: false,
+            recheck_retained_fee: false,
+            require_admitted_signature: false,
+            use_installed_descriptor: false,
+            recover_expired_receipts: false,
+        })
     }
     /// A SEP-53 signature over the sign-in message by the account's ed25519 key.
     fn verify_sign_in(
