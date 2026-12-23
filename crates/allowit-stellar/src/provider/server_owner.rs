@@ -162,15 +162,32 @@ pub fn code_hash(wasm: &[u8]) -> Result<[u8; 32]> {
     native::admin::check_wallet_code(wasm).map_err(crate::provider::failure)
 }
 pub fn connect(endpoint: &str) -> Result<std::sync::Arc<dyn crate::host::runtime::Transport>> {
-    struct Transport(native::rpc::HttpRpc);
+    struct Transport {
+        rpc: native::rpc::HttpRpc,
+        network: std::sync::OnceLock<serde_json::Value>,
+    }
     impl crate::host::runtime::Transport for Transport {
         fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
-            native::rpc::Rpc::call(&self.0, method, params).map_err(crate::provider::failure)
+            let call = || {
+                native::rpc::Rpc::call(&self.rpc, method, params).map_err(crate::provider::failure)
+            };
+            if method != "getNetwork" {
+                return call();
+            }
+            if let Some(reply) = self.network.get() {
+                return Ok(reply.clone());
+            }
+            let reply = call()?;
+            if !reply["passphrase"].is_string() {
+                return Ok(reply);
+            }
+            Ok(self.network.get_or_init(|| reply).clone())
         }
     }
-    Ok(std::sync::Arc::new(Transport(
-        native::rpc::HttpRpc::new(endpoint).map_err(crate::provider::failure)?,
-    )))
+    Ok(std::sync::Arc::new(Transport {
+        rpc: native::rpc::HttpRpc::new(endpoint).map_err(crate::provider::failure)?,
+        network: std::sync::OnceLock::new(),
+    }))
 }
 pub fn fee_bounds() -> crate::host::runtime::owner::FeeBounds {
     crate::host::runtime::owner::FeeBounds {

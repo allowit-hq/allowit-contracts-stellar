@@ -11,7 +11,7 @@ repository = "https://github.com/allowit-hq/allowit-contracts-stellar"
 [workspace.dependencies]
 soroban-sdk = "=28.0.0"
 allowit = { package = "allowit-stellar-policy", path = "crates/policy", version = "0.4" }
-allowit-core = { git = "https://github.com/allowit-hq/allowit-core.git", rev = "6965d415347d4088a6c6f524137ff2e8ca19924a", version = "0.23", default-features = false, features = ["std"] }
+allowit-core = { git = "https://github.com/allowit-hq/allowit-core.git", rev = "7d9d4509a0b2736dbaa316e2692b059d47ad8142", version = "0.24", default-features = false, features = ["std"] }
 
 # Every Allowit workspace uses this profile block, so a shared target directory
 # builds each shared crate once. Release builds keep overflow checks, which the

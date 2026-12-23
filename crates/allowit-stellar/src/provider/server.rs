@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 mod owner_pass;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod reservation_tests;
 
 fn checked<T>(r: native::Result<T>) -> Result<T> {
     r.map_err(crate::provider::failure)
@@ -1980,6 +1982,10 @@ impl crate::host::vendors::RuntimeProvider for Provider {
             })
             .collect()
     }
+    fn verify_endpoint(&self) -> Result<()> {
+        self.transport_network()
+    }
+
     fn lapsed(&self, p: &Prepared) -> Result<bool> {
         self.network(p.network())?;
         let p = prepared(p)?;
@@ -1991,6 +1997,31 @@ impl crate::host::vendors::RuntimeProvider for Provider {
             return checked(native::seller_settled::lapsed(self.rpc(), &p));
         }
         checked(rpc::operation_lapsed(self.rpc(), &p))
+    }
+
+    fn reservation_lapsed(
+        &self,
+        p: &Prepared,
+        retained: Option<&Signed>,
+        _observed: Option<Status>,
+    ) -> Result<bool> {
+        self.network(p.network())?;
+        let p = prepared(p)?;
+        if p.payment_authorization.is_some() {
+            return checked(native::seller_settled::lapsed(self.rpc(), &p));
+        }
+        if p.config.route != WalletRoute::PolicyWallet {
+            return Ok(false);
+        }
+        let retained = retained.map(signed).transpose()?;
+        if retained.as_ref().is_some_and(|s| {
+            self.network(&s.prepared.config.network).is_err()
+                || s.prepared.config.wallet != p.config.wallet
+                || s.prepared.request.operation.nonce != p.request.operation.nonce
+        }) {
+            return Ok(false);
+        }
+        checked(rpc::reservation_lapsed(self.rpc(), &p, retained.as_ref()))
     }
     /// What a receipt changes: the outcome by the wallet's custody, a keypair wallet's next nonce,
     /// a contract wallet's gas carry, counted gas and usage. See [`settlement_of`].
