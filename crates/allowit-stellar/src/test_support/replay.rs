@@ -45,6 +45,7 @@ pub struct WalletReplay {
     base: OwnerLedger,
     owner: OwnerKey,
     state: Mutex<State>,
+    reservation: crate::provider::server::reservation_tests::ReservationReplay,
 }
 /// The signature of a transaction hash with the key of the wallet's owner.
 pub type OwnerKey = Box<dyn Fn(&[u8; 32]) -> native::Result<[u8; 64]> + Send + Sync>;
@@ -73,6 +74,7 @@ impl WalletReplay {
             base: OwnerLedger::new(config),
             owner,
             state: Mutex::new(state),
+            reservation: Default::default(),
         }
     }
     /// The ledger of the keypair wallet of the plugin's public profile fixture. The owner of
@@ -343,6 +345,9 @@ impl rpc::Rpc for WalletReplay {
 /// contract that signs an owner step as the wallet's owner.
 impl crate::host::runtime::Transport for WalletReplay {
     fn call(&self, method: &str, params: Value) -> crate::host::error::Result<Value> {
+        if let Some(reply) = self.reservation.call(method, &params) {
+            return reply;
+        }
         if method == crate::host::plugin::REPLAY_SIGN_OWNER_STEP {
             return self
                 .sign_owner_step(params["payload"].as_str().unwrap_or_default())

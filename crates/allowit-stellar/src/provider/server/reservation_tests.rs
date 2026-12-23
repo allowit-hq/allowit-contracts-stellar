@@ -1,7 +1,7 @@
 use super::*;
 use crate::{self as stellar, test_support};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use stellar_xdr::{
     ContractDataDurability, LedgerKey, OperationBody, ScVal, SorobanCredentials,
     TransactionEnvelope,
@@ -103,6 +103,9 @@ impl rpc::Rpc for Ledger {
         self.calls.lock().unwrap().push(method.into());
         match method {
             "getNetwork" => Ok(json!({"passphrase": self.passphrase})),
+            "getLatestLedger" => {
+                Ok(json!({"sequence": 501, "closeTime": self.sealed["latestLedgerCloseTime"]}))
+            }
             "getTransaction" if params["hash"] == self.hashes[0] => Ok(self.original.clone()),
             "getTransaction" if params["hash"] == self.hashes[1] => Ok(self.sealed.clone()),
             "getEvents" => Ok(self.events.clone()),
@@ -164,12 +167,13 @@ impl Ledger {
         }
     }
 
+    #[cfg(test)]
     fn proves(self, payment: &SignedOperation, use_signed: bool) -> (bool, Vec<String>) {
         use crate::host::vendors::RuntimeProvider;
         let network = &payment.prepared.config.network;
         let prepared = Prepared(packet(network, &payment.prepared).unwrap());
         let signed = Signed(packet(network, payment).unwrap());
-        let ledger = Arc::new(self);
+        let ledger = std::sync::Arc::new(self);
         let provider = Provider::from_rpc_inner(network, ledger.clone());
         let lapsed = provider
             .reservation_lapsed(&prepared, use_signed.then_some(&signed), None)
@@ -179,6 +183,43 @@ impl Ledger {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ReservationReplay(Mutex<Option<Ledger>>);
+
+impl ReservationReplay {
+    pub(crate) fn call(&self, method: &str, params: &Value) -> Option<Result<Value>> {
+        let mut ledger = self.0.lock().unwrap();
+        match method {
+            "allowitReplay_reservation" => Some((|| {
+                let network = params
+                    .as_str()
+                    .ok_or_else(|| Error::config("Expected a fixture network"))?;
+                checked(stellar::passphrase(network))?;
+                let payment = signed_payment(network);
+                let mut replay = Ledger::new(&payment);
+                replay.replay = None;
+                *ledger = Some(replay);
+                Ok(json!({
+                    "prepared": {"rail": crate::plugin::ID, "packet": payment.prepared},
+                    "signed": {"rail": crate::plugin::ID, "packet": payment},
+                }))
+            })()),
+            "allowitReplay_setReservationLapse" => Some((|| {
+                let replay = ledger
+                    .as_mut()
+                    .ok_or_else(|| Error::config("Initialize the reservation replay first"))?;
+                replay.replay =
+                    (params == true).then(|| json!({"entries": [], "latestLedger": "501"}));
+                Ok(Value::Null)
+            })()),
+            _ => ledger
+                .as_ref()
+                .map(|replay| checked(rpc::Rpc::call(replay, method, params.clone()))),
+        }
+    }
+}
+
+#[cfg(test)]
 #[test]
 fn stellar_lapse_keeps_reservation_without_post_expiry_wallet_read() {
     for network in ["stellar:testnet", "stellar:pubnet"] {
@@ -197,6 +238,7 @@ fn stellar_lapse_keeps_reservation_without_post_expiry_wallet_read() {
     }
 }
 
+#[cfg(test)]
 #[test]
 fn the_distinct_sealed_hash_and_its_later_expiry_ledger_are_required() {
     let payment = signed_payment("stellar:testnet");
@@ -239,6 +281,7 @@ fn the_distinct_sealed_hash_and_its_later_expiry_ledger_are_required() {
     );
 }
 
+#[cfg(test)]
 #[test]
 fn a_wrong_network_or_incomplete_or_matching_events_keep_the_hold() {
     let payment = signed_payment("stellar:testnet");

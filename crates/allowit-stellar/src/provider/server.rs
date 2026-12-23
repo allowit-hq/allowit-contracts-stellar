@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 mod owner_pass;
-#[cfg(test)]
-mod reservation_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod reservation_tests;
 
 fn checked<T>(r: native::Result<T>) -> Result<T> {
     r.map_err(crate::provider::failure)
