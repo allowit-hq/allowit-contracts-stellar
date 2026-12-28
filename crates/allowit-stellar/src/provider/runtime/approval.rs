@@ -5,16 +5,6 @@ use crate::host::error::{Error, Result};
 use allowit_core::client::store::Store;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
-/// Admit the Native approval-link network before reading caller input.
-pub fn check_network(network: &str) -> Result<()> {
-    if network != "stellar:testnet" {
-        return Err(Error::unsupported(
-            "Native Stellar approval links support Testnet only",
-        ));
-    }
-    Ok(())
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PolicyBinding {
