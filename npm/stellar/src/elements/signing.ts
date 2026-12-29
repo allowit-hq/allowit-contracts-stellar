@@ -1,6 +1,6 @@
 import type {OwnerStep} from '@allowit/core';
 import {canonicalNetwork, networkPassphrase, strkey} from '../plugin.js';
-import {base, emit, expiry, h, type Data} from './base.js';
+import {base, countDown, emit, h, inTime, type Data} from './base.js';
 import {link} from './display.js';
 import {StepRefusal, refusal} from '../refusal.js';
 import {APPROVE_POLICY, SET_UP_WALLET, TRUSTLINE_RESERVE, WALLET_FEE_FLOAT, WALLET_RESERVE, approvalMessage, nativeSetupDifference, nativeSetupOf, policyApproval, validUntilOf} from '../native-wallet.js';
@@ -155,10 +155,16 @@ export function walletSignInElement() {
   };
 }
 
+/** The review that each owner-sign element shows now: a host that replaces `.data` ends the review before it. */
+const reviews = new WeakMap<HTMLElement, object>();
+
 export function ownerSignElement() {
   return class extends base() {
     render(): void {
       const data = (this.data ?? {}) as Data;
+      const review = {};
+      reviews.set(this, review);
+      const live = () => this.isConnected && reviews.get(this) === review;
       const id = canonicalNetwork(data.network), step = ownerStep(data.step);
       const summary = Array.isArray(data.summary) ? data.summary as {label?: unknown; value?: unknown}[] : [];
       if (!id || !step) {this.replaceChildren(h('p', {class: 'invalid'}, 'This owner step is invalid.')); return;}
@@ -189,10 +195,15 @@ export function ownerSignElement() {
             if (data.intent !== undefined) throw refusal('owner_step_differs', 'The step asks you to approve a policy with a signed message. You asked for a step that signs a transaction. This step was not signed.');
             const {connectWallet, signWalletMessage} = await import('./wallet.js');
             const owner = typeof data.owner === 'string' && strkey(data.owner) ? data.owner : await connectWallet(id);
-            const signedPayload = await signWalletMessage(message, owner, id);
+            const late = () => refusal('wallet_signing_failed', 'This approval expired before it was signed. Prepare it again.');
+            if (step.expiresAt <= Date.now() / 1000) throw late();
+            const signedPayload = await inTime(signWalletMessage(message, owner, id), step.expiresAt,
+              () => refusal('wallet_signing_failed', 'This approval expired before it was signed. Close the open request in your wallet, then prepare it again.'));
             status.textContent = 'Signed.';
             emit(this, 'allowit-signed', {signedPayload, hash: step.hash});
           } catch (error) {
+            // A review that the host replaced reports nothing once its step expired: the page shows another step.
+            if (step.expiresAt <= Date.now() / 1000 && !live()) return;
             status.textContent = error instanceof Error ? error.message : String(error);
             emit(this, 'allowit-error', failure(error, 'wallet_signing_failed'));
           } finally {sign.disabled = false;}
@@ -222,13 +233,17 @@ export function ownerSignElement() {
         rows.push(h('dt', {}, 'Who can pay'), h('dd', {}, 'Your agent and the server, only together. You can do everything alone.'));
       }
       rows.push(h('dt', {}, 'Transaction'), h('dd', {}, link(id, 'tx', step.hash, `${step.hash.slice(0, 8)}…`)));
-      rows.push(h('dt', {}, 'Expires'), h('dd', {}, expiry(step.expiresAt)));
+      // The time left counts down while this review is shown.
+      const left = h('dd', {});
+      countDown(left, step.expiresAt, live);
+      rows.push(h('dt', {}, 'Expires'), left);
       const list = h('dl', {class: 'owner-step'}, ...rows);
       const status = h('p', {class: 'status', role: 'status'});
       const sign = button('Sign in wallet', async () => {
         sign.disabled = true; status.textContent = 'Checking the transaction…';
         try {
-          if (step.expiresAt <= Date.now() / 1000) throw refusal('owner_transaction_expired', 'This owner step expired before it was signed. Prepare it again.');
+          const late = () => refusal('owner_transaction_expired', 'This owner step expired before it was signed. Prepare it again.');
+          if (step.expiresAt <= Date.now() / 1000) throw late();
           if (await payloadHash(step.payload, id) !== step.hash) throw refusal('review_differs', 'The transaction differs from the reviewed step, so this step was not signed. Prepare it again.');
           // The step is compared with what the owner asked for before the wallet opens. The owner's account of that
           // request signs.
@@ -236,8 +251,11 @@ export function ownerSignElement() {
           const {signWalletTransaction} = await import('./wallet.js');
           // The owner cancelled while the ledger was read: an element that its host removed opens no wallet.
           if (!this.isConnected) return;
+          // The read of the ledger took time: a step that expired in between opens no wallet.
+          if (step.expiresAt <= Date.now() / 1000) throw late();
           status.textContent = 'Waiting for the wallet…';
-          const signedPayload = await signWalletTransaction(step.payload, owner, id);
+          const signedPayload = await inTime(signWalletTransaction(step.payload, owner, id), step.expiresAt,
+            () => refusal('owner_transaction_expired', 'This owner step expired before it was signed. Close the open request in your wallet, then prepare it again.'));
           // The envelope shows another transaction, or no owner signature. It never shows another signer.
           const problem = await signedPayloadProblem(signedPayload, id, step.hash, owner);
           if (problem === 'other_transaction') throw refusal('wallet_signed_other_transaction', 'The wallet returned another transaction than the reviewed step. Its bytes were not sent; sign the reviewed step again.');
@@ -246,6 +264,8 @@ export function ownerSignElement() {
           status.textContent = 'Signed.';
           emit(this, 'allowit-signed', {signedPayload, hash: step.hash});
         } catch (error) {
+          // A review that the host replaced reports nothing once its step expired: the page shows another step.
+          if (step.expiresAt <= Date.now() / 1000 && !live()) return;
           status.textContent = error instanceof Error ? error.message : String(error);
           emit(this, 'allowit-error', failure(error, 'wallet_signing_failed'));
         } finally {sign.disabled = false;}
