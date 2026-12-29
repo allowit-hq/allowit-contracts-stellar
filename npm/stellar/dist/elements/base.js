@@ -17,7 +17,7 @@ export function shortAddress(address) {
 export function expiry(seconds, now = Date.now()) {
     const left = Math.max(0, Math.floor(seconds - now / 1000));
     const parts = left >= 3600 ? `${Math.floor(left / 3600)} h ${Math.floor(left % 3600 / 60)} min` : left >= 60 ? `${Math.floor(left / 60)} min` : `${left} s`;
-    return `${new Date(seconds * 1000).toLocaleString()} (${left > 0 ? `${parts} left` : 'expired'})`;
+    return `${new Date(seconds * 1000).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })} (${left > 0 ? `${parts} left` : 'expired'})`;
 }
 /**
  * `work`, or the failure `late()` where the time `seconds` (Unix time) comes first: a wallet's prompt can stay open past
