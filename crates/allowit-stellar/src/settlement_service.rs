@@ -472,7 +472,7 @@ fn pending(network: &str, authorization: Option<Authorization>, hash: [u8; 32]) 
 }
 
 impl SettlementProvider for Service {
-    fn supported(&self, network: &str) -> HostResult<Supported> {
+    fn supported(&self, network: &str, _signer: &str) -> HostResult<Supported> {
         let network = crate::host::routing::normalize(network)?;
         Ok(Supported {
             kinds: vec![json!({
@@ -807,7 +807,7 @@ mod tests {
         assert_eq!(timeout, 300);
         // Another signed entry is another authorization.
         assert_ne!(authorization.id, [0; 32]);
-        let supported = SERVICE_HOOK.supported(NETWORK).unwrap();
+        let supported = SERVICE_HOOK.supported(NETWORK, &service()).unwrap();
         assert_eq!(supported.signers_key, "stellar:*");
         assert_eq!(supported.kinds[0]["extra"]["areFeesSponsored"], true);
         assert_eq!(supported.kinds[0]["network"], NETWORK);
