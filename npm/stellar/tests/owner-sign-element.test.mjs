@@ -126,7 +126,7 @@ test('the element says that the step expired while the wallet prompt is still op
   try {
     const answer = await press(t, entry, data(entry));
     assert.deepEqual([answer.type, answer.detail.code, answer.asked], ['allowit-error', 'owner_transaction_expired', 1]);
-    assert.match(answer.status, /expired before it was signed\. Prepare it again\./);
+    assert.match(answer.status, /expired before it was signed\. Close the open request in your wallet, then prepare it again\./);
     await new Promise(resolve => setTimeout(resolve, 1_100));
     assert.ok(all(answer.element.children).some(node => /\(expired\)/.test(node.textContent)));
   } finally {unanswered = false;}

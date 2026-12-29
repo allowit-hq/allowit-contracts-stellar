@@ -193,7 +193,7 @@ export function ownerSignElement() {
                         const late = () => refusal('wallet_signing_failed', 'This approval expired before it was signed. Prepare it again.');
                         if (step.expiresAt <= Date.now() / 1000)
                             throw late();
-                        const signedPayload = await inTime(signWalletMessage(message, owner, id), step.expiresAt, late);
+                        const signedPayload = await inTime(signWalletMessage(message, owner, id), step.expiresAt, () => refusal('wallet_signing_failed', 'This approval expired before it was signed. Close the open request in your wallet, then prepare it again.'));
                         status.textContent = 'Signed.';
                         emit(this, 'allowit-signed', { signedPayload, hash: step.hash });
                     }
@@ -260,7 +260,7 @@ export function ownerSignElement() {
                     if (step.expiresAt <= Date.now() / 1000)
                         throw late();
                     status.textContent = 'Waiting for the wallet…';
-                    const signedPayload = await inTime(signWalletTransaction(step.payload, owner, id), step.expiresAt, late);
+                    const signedPayload = await inTime(signWalletTransaction(step.payload, owner, id), step.expiresAt, () => refusal('owner_transaction_expired', 'This owner step expired before it was signed. Close the open request in your wallet, then prepare it again.'));
                     // The envelope shows another transaction, or no owner signature. It never shows another signer.
                     const problem = await signedPayloadProblem(signedPayload, id, step.hash, owner);
                     if (problem === 'other_transaction')
