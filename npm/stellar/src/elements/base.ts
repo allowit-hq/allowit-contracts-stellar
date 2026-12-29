@@ -23,6 +23,35 @@ export function expiry(seconds: number, now = Date.now()): string {
   return `${new Date(seconds * 1000).toLocaleString()} (${left > 0 ? `${parts} left` : 'expired'})`;
 }
 
+/**
+ * `work`, or the failure `late()` where the time `seconds` (Unix time) comes first: a wallet's prompt can stay open past
+ * the time of its step. What `work` gives after that is reported nowhere.
+ */
+export function inTime<T>(work: Promise<T>, seconds: number, late: () => Error): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const end = new Promise<never>((_, reject) => {
+    const wait = () => {
+      const left = seconds * 1000 - Date.now();
+      if (left <= 0) reject(late());
+      // A timer holds at most 2^31-1 ms.
+      else timer = setTimeout(wait, Math.min(left, 2_147_483_647));
+    };
+    wait();
+  });
+  return Promise.race([work, end]).finally(() => clearTimeout(timer));
+}
+
+/** Shows in `node` the time left until `seconds`, each second while `shown()` holds. */
+export function countDown(node: HTMLElement, seconds: number, shown: () => boolean): void {
+  node.textContent = expiry(seconds);
+  const tick = setInterval(() => {
+    if (shown()) node.textContent = expiry(seconds);
+    if (!shown() || seconds * 1000 <= Date.now()) clearInterval(tick);
+  }, 1_000);
+  // Outside a browser a timer is an object that would hold its process.
+  (tick as unknown as {unref?: () => void}).unref?.();
+}
+
 /** A base class whose subclasses render from `data`. Created only inside `defineElements`. */
 export function base(): {new (): HTMLElement & {data: Data | undefined; render(): void}} {
   return class extends HTMLElement {

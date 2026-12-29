@@ -45,7 +45,7 @@ async function press(t, entry, data, label = 'Sign in wallet') {
     return href === wasmUrl.href ? new Response(await readFile(wasmUrl)) : replies[href]?.() ?? json({}, 404);
   });
   const {ownerSignElement} = await import('../dist/elements/signing.js');
-  const element = new (ownerSignElement())();
+  const element = mounted = new (ownerSignElement())();
   element.data = data;
   const sign = all(element.children).find(node => node.tag === 'button' && node.textContent === label);
   assert.ok(sign, 'the element shows its sign button');
@@ -55,17 +55,22 @@ async function press(t, entry, data, label = 'Sign in wallet') {
     sign.click();
   });
   const status = all(element.children).find(node => node.attributes.role === 'status')?.textContent ?? '';
-  return {...answer, asked: signed.length - before, status};
+  return {...answer, asked: signed.length - before, status, element};
 }
 
 // The wallet: it signs what it is given with the owner's key, and records it.
 const signed = [];
+/** Whether the owner leaves the wallet's prompt open. */
+let unanswered = false;
+/** The element that `press` mounted last. */
+let mounted;
 test.before(() => {
   test.mock.module(new URL('../dist/elements/wallet.js', import.meta.url).href, {namedExports: {
     connectWallet: async () => owner.publicKey(),
     signWalletMessage: async () => assert.fail('no message is signed here'),
     signWalletTransaction: async payload => {
       signed.push(payload);
+      if (unanswered) return new Promise(() => {});
       const tx = TransactionBuilder.fromXDR(payload, Networks.TESTNET);
       tx.sign(owner);
       return tx.toXDR();
@@ -111,6 +116,35 @@ test('the wallet never opens for a transaction step when the page names no reque
     assert.equal(answer.type, 'allowit-error', entry.name);
     assert.match(answer.detail.message, /did not say what you asked for with this step.+This step was not signed\.$/, entry.name);
   }
+});
+
+test('the element says that the step expired while the wallet prompt is still open, and counts the time down', async t => {
+  const entry = honest.find(e => e.name === 'native return XLM'), real = Date.now, began = real();
+  // A step with 1.3 s left on a clock that runs, and a wallet whose prompt nobody answers.
+  t.mock.method(Date, 'now', () => entry.step.expiresAt * 1000 - 1_300 + (real() - began));
+  unanswered = true;
+  try {
+    const answer = await press(t, entry, data(entry));
+    assert.deepEqual([answer.type, answer.detail.code, answer.asked], ['allowit-error', 'owner_transaction_expired', 1]);
+    assert.match(answer.status, /expired before it was signed\. Prepare it again\./);
+    await new Promise(resolve => setTimeout(resolve, 1_100));
+    assert.ok(all(answer.element.children).some(node => /\(expired\)/.test(node.textContent)));
+  } finally {unanswered = false;}
+});
+
+test('a review that the page replaced says nothing when its step expires', async t => {
+  const entry = honest.find(e => e.name === 'native return XLM'), real = Date.now, began = real();
+  t.mock.method(Date, 'now', () => entry.step.expiresAt * 1000 - 1_300 + (real() - began));
+  unanswered = true;
+  try {
+    const answer = press(t, entry, data(entry));
+    const before = signed.length;
+    for (let i = 0; i < 100 && signed.length === before; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(signed.length, before + 1, 'the prompt is open');
+    mounted.data = data(entry);
+    mounted.render();
+    assert.equal(await Promise.race([answer.then(() => 'said'), new Promise(resolve => setTimeout(() => resolve('silent'), 1_600))]), 'silent');
+  } finally {unanswered = false;}
 });
 
 test('a message approval that arrives with a request for a transaction is not signed: the wallet never opens', async t => {
